@@ -95,7 +95,13 @@ struct FabricNode::Impl {
     /// Serializes stop() so that a second caller waits for the first to finish draining
     /// instead of racing it into the runtime teardown.
     std::mutex stop_mutex;
-    std::vector<std::thread> workers;
+    /// A connection thread sets its flag as its last act; finished threads are joined and
+    /// dropped at the next accept instead of being kept until stop().
+    struct Worker {
+        std::thread thread;
+        std::shared_ptr<std::atomic<bool>> exited;
+    };
+    std::vector<Worker> workers;
     std::vector<std::intptr_t> live_sockets;
     std::thread serve_thread;
     bool owns_serve_thread = false;
@@ -204,12 +210,33 @@ VoidResult FabricNode::serve() {
             continue;
         }
 
+        {
+            std::vector<std::thread> finished;
+            {
+                std::lock_guard<std::mutex> guard(impl.bookkeeping);
+                for (auto it = impl.workers.begin(); it != impl.workers.end();) {
+                    if (it->exited->load()) {
+                        finished.push_back(std::move(it->thread));
+                        it = impl.workers.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
+            // Joined outside the bookkeeping lock, like stop() does; these threads have
+            // already finished their work.
+            for (auto& thread : finished) {
+                thread.join();
+            }
+        }
+
         ++impl.connections_accepted;
         ++impl.active_connections;
         net::Socket socket = std::move(accepted.value());
         const std::intptr_t handle = socket.handle();
+        auto exited = std::make_shared<std::atomic<bool>>(false);
 
-        std::thread worker([this, socket = std::move(socket), handle]() mutable {
+        std::thread worker([this, socket = std::move(socket), handle, exited]() mutable {
             const std::intptr_t owned = socket.release();
             handle_connection(owned);
             Impl& state = *impl_;
@@ -222,12 +249,13 @@ VoidResult FabricNode::serve() {
                 }
             }
             --state.active_connections;
+            exited->store(true);
         });
 
         {
             std::lock_guard<std::mutex> guard(impl.bookkeeping);
             impl.live_sockets.push_back(handle);
-            impl.workers.push_back(std::move(worker));
+            impl.workers.push_back(Impl::Worker{std::move(worker), exited});
         }
     }
     return VoidResult{};
@@ -560,7 +588,7 @@ void FabricNode::stop() {
 
     // 3. join outside the bookkeeping lock: a worker takes that lock on its way out, so
     //    holding it here would deadlock the very work being awaited.
-    std::vector<std::thread> workers;
+    std::vector<Impl::Worker> workers;
     {
         std::lock_guard<std::mutex> guard(impl.bookkeeping);
         workers = std::move(impl.workers);
@@ -568,15 +596,15 @@ void FabricNode::stop() {
     }
     const auto self = std::this_thread::get_id();
     for (auto& worker : workers) {
-        if (!worker.joinable()) {
+        if (!worker.thread.joinable()) {
             continue;
         }
-        if (worker.get_id() == self) {
+        if (worker.thread.get_id() == self) {
             // A worker asking for shutdown must not try to join itself.
-            worker.detach();
+            worker.thread.detach();
             continue;
         }
-        worker.join();
+        worker.thread.join();
     }
 
     {

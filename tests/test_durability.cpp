@@ -2,9 +2,11 @@
 // Copyright 2026 Summon Software Labs.
 // SPDX-License-Identifier: Apache-2.0
 
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 
 #include "framework.hpp"
 #include "priority_fabric/durability.hpp"
@@ -379,4 +381,30 @@ PF_TEST(durability, refusals_are_audited_in_memory_but_never_extend_the_journal)
         }
     }
     PF_CHECK_EQ(rejections, std::uint64_t{50});
+}
+
+PF_TEST(durability, a_checkpoint_waits_for_a_reader_to_close) {
+    Fabric fabric;
+    PF_REQUIRE(build_small_world(fabric, "durability-reader"));
+    PF_REQUIRE_OK(fabric.runtime.checkpoint());
+    const std::filesystem::path snapshot = fabric.directory.path() / "state" / "snapshot.pfs";
+    bool reader_opened = false;
+    bool checkpointed = false;
+    {
+        // Another tool reading the store (an inspection, a scan) holds the snapshot open
+        // while the next checkpoint replaces it, and closes it shortly after.
+        std::ifstream reader(snapshot, std::ios::binary);
+        reader_opened = reader.is_open();
+        auto& runtime = fabric.runtime;
+        std::thread writer([&runtime, &checkpointed] { checkpointed = runtime.checkpoint().ok(); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        reader.close();
+        writer.join();
+    }
+    PF_CHECK(reader_opened);
+    // The checkpoint is not lost because a reader had the snapshot open for a moment.
+    PF_CHECK(checkpointed);
+    const auto report = fabric.runtime.integrity_report();
+    PF_CHECK(report.ok);
+    PF_CHECK(report.health == pf::Health::Healthy);
 }

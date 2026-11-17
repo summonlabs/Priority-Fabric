@@ -5,6 +5,7 @@
 // The framed transport, exercised against a real listener on real loopback sockets inside this
 // process. Multiprocess coverage lives in the pf_multiprocess_tests binary.
 
+#include <chrono>
 #include <string>
 #include <thread>
 #include <vector>
@@ -495,3 +496,51 @@ PF_TEST(transport, a_polite_shutdown_stops_the_accept_loop) {
     running.node.stop();
     PF_CHECK(running.node.active_connections() == 0);
 }
+
+#if defined(_WIN32)
+PF_TEST(transport, finished_connections_release_their_threads) {
+    RunningNode running;
+    PF_REQUIRE(start_node(running, "transport-threads"));
+    // One complete session: connected, answered, closed and gone from the node.
+    const auto serve_one = [&running]() {
+        {
+            pf::NodeClient client;
+            pf::NodeClient::Options options;
+            options.port = running.node.port();
+            if (!client.connect(options).ok() ||
+                !client.hello(publisher_id("wire.threads"), boot_for("transport-threads")).ok() ||
+                !client.ping().ok()) {
+                return false;
+            }
+            client.disconnect();
+        }
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (running.node.active_connections() != 0) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return true;
+    };
+    const bool first_served = serve_one();
+    DWORD before = 0;
+    const bool counted_before = ::GetProcessHandleCount(::GetCurrentProcess(), &before) != 0;
+    constexpr int kSessions = 200;
+    int served = 0;
+    for (int index = 0; index < kSessions; ++index) {
+        if (serve_one()) {
+            ++served;
+        }
+    }
+    DWORD after = 0;
+    const bool counted_after = ::GetProcessHandleCount(::GetCurrentProcess(), &after) != 0;
+    running.node.stop();
+    PF_CHECK(first_served);
+    PF_CHECK(counted_before && counted_after);
+    PF_CHECK(served == kSessions);
+    // A retained connection thread keeps its handle, so growth that tracks the session
+    // count is the defect.
+    PF_CHECK(after < before + 64);
+}
+#endif
