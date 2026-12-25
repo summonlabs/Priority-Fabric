@@ -5,12 +5,14 @@
 #include "priority_fabric/runtime.hpp"
 
 #include <algorithm>
+#include <deque>
 #include <mutex>
 #include <shared_mutex>
 #include <utility>
 #include <vector>
 
 #include "evaluate.hpp"
+#include "priority_fabric/text.hpp"
 #include "state.hpp"
 #include "store.hpp"
 
@@ -25,6 +27,11 @@ namespace pf {
 //   * nothing in the runtime re-enters a public method from inside the lock, so there is no
 //     read-to-write re-entry path.
 struct FabricRuntime::Impl {
+    /// MinGW sets a shared_mutex up at its first use, and several first users at the same moment
+    /// can all get it: two writers then change the state together. Nobody else sees this object
+    /// yet, so the first use happens here.
+    Impl() { const std::unique_lock<std::shared_mutex> first_use(state_mutex); }
+
     mutable std::shared_mutex state_mutex;
     mutable std::mutex stats_mutex;
     detail::StateImage image;
@@ -35,6 +42,9 @@ struct FabricRuntime::Impl {
     bool closed = true;
     bool allow_new_publishers = true;
     FabricStats stats;
+    /// Refused attempts, oldest first. They are kept apart from the image, which must stay
+    /// exactly what a replay of the durable records reproduces.
+    std::deque<AuditEntry> refusals;
 };
 
 namespace {
@@ -63,10 +73,16 @@ struct CommitOutcome {
 /// Records a refused attempt in the in-memory audit ring. Refusals are deliberately not
 /// journaled: an attacker that can reach the runtime could otherwise grow the durable store
 /// without bound. They are visible through audit() and stats() for the life of the process.
-void record_rejection(detail::StateImage& image, const Limits& limits, std::string op,
-                      const Status& status, const Session& actor) {
+/// A refusal carries the number the next accepted change will get and uses none up.
+template <typename Impl>
+void record_rejection(Impl& impl, std::string op, const Status& status, const Session& actor) {
+    const detail::StateImage& image = impl.image;
+    std::deque<AuditEntry>& refusals = impl.refusals;
+    if (impl.limits.max_audit_entries == 0) {
+        return;
+    }
     AuditEntry entry;
-    entry.sequence = image.next_audit_sequence++;
+    entry.sequence = image.next_audit_sequence;
     entry.op = std::move(op);
     entry.result = status.code();
     entry.detail = status.message();
@@ -79,7 +95,10 @@ void record_rejection(detail::StateImage& image, const Limits& limits, std::stri
     entry.provenance.recorded_at_ms = wall_clock_ms();
     entry.provenance.op = entry.op;
     entry.state_generation = image.generation;
-    detail::append_audit(image, std::move(entry), limits);
+    if (refusals.size() >= impl.limits.max_audit_entries) {
+        refusals.pop_front();
+    }
+    refusals.push_back(std::move(entry));
 }
 
 [[nodiscard]] detail::Mutation base_mutation(const Session& actor, detail::MutationOp op,
@@ -93,6 +112,15 @@ void record_rejection(detail::StateImage& image, const Limits& limits, std::stri
     mutation.recorded_at_ms = wall_clock_ms();
     mutation.reason = std::move(reason);
     return mutation;
+}
+
+/// The caller's reason, or the fabric's own words within the caller's note limit.
+[[nodiscard]] std::string reason_or(std::string_view reason, std::string_view fallback,
+                                    const Limits& limits) {
+    if (reason.empty()) {
+        return bound_text(fallback, limits.max_note_length);
+    }
+    return std::string(reason);
 }
 
 [[nodiscard]] bool session_shape_valid(const Session& session) {
@@ -223,7 +251,8 @@ bool FabricRuntime::closed() const noexcept {
 // Authority
 // ---------------------------------------------------------------------------------------
 
-Result<Session> FabricRuntime::grant_authority(const PublisherId& publisher, const BootId& boot) {
+Result<Session> FabricRuntime::grant_authority(const PublisherId& publisher, const BootId& boot,
+                                               std::string_view reason) {
     if (!impl_) {
         return make_error(StatusCode::NotReady, "the runtime was never opened");
     }
@@ -262,7 +291,8 @@ Result<Session> FabricRuntime::grant_authority(const PublisherId& publisher, con
     bool live_other_incarnation = false;
     for (const auto& entry : impl.image.authority) {
         if (entry.first.first == publisher) {
-            known_publisher = true;
+            // A fence can name an incarnation that never held a grant; that registers nobody.
+            known_publisher = known_publisher || entry.second.token.is_valid();
             if (entry.first.second != boot && entry.second.state == AuthorityState::Granted) {
                 live_other_incarnation = true;
             }
@@ -301,7 +331,8 @@ Result<Session> FabricRuntime::grant_authority(const PublisherId& publisher, con
     detail::Mutation grant =
         base_mutation(Session{publisher, boot, impl.image.epoch,
                               FencingToken{impl.image.next_fencing_token}},
-                      detail::MutationOp::GrantAuthority, "authority granted");
+                      detail::MutationOp::GrantAuthority,
+                      std::string(reason.empty() ? "authority granted" : reason));
     grant.system = true;
     auto outcome = commit_mutation(impl.store, impl.image, grant);
     if (!outcome.ok()) {
@@ -335,10 +366,10 @@ Result<FabricEpoch> FabricRuntime::advance_epoch(const Session& actor, std::stri
         return make_error(StatusCode::NotReady, "the runtime is closed");
     }
     auto mutation = base_mutation(actor, detail::MutationOp::AdvanceEpoch,
-                                  std::string(reason.empty() ? "epoch advanced" : reason));
+                                  reason_or(reason, "epoch advanced", impl.limits));
     auto outcome = commit_mutation(impl.store, impl.image, mutation);
     if (!outcome.ok()) {
-        record_rejection(impl.image, impl.limits, "advance_epoch", outcome.status(), actor);
+        record_rejection(impl, "advance_epoch", outcome.status(), actor);
         std::lock_guard<std::mutex> guard(impl.stats_mutex);
         impl.stats.mutations_rejected += 1;
         return outcome.status();
@@ -370,12 +401,12 @@ VoidResult FabricRuntime::fence(const Session& actor, const PublisherId& publish
     const bool already_fenced =
         target != impl.image.authority.end() && target->second.state == AuthorityState::Fenced;
     auto mutation = base_mutation(actor, detail::MutationOp::FenceAuthority,
-                                  std::string(reason.empty() ? "fenced" : reason));
+                                  reason_or(reason, "fenced", impl.limits));
     mutation.fence_publisher = publisher;
     mutation.fence_boot = boot;
     auto outcome = commit_mutation(impl.store, impl.image, mutation);
     if (!outcome.ok()) {
-        record_rejection(impl.image, impl.limits, "fence", outcome.status(), actor);
+        record_rejection(impl, "fence", outcome.status(), actor);
         std::lock_guard<std::mutex> guard(impl.stats_mutex);
         impl.stats.mutations_rejected += 1;
         return outcome.status();
@@ -402,6 +433,42 @@ Result<AuthorityState> FabricRuntime::authority_state(const PublisherId& publish
     return entry->second.state;
 }
 
+VoidResult FabricRuntime::check_session(const Session& actor) const {
+    if (!impl_) {
+        return make_error(StatusCode::NotReady, "the runtime was never opened");
+    }
+    if (!session_shape_valid(actor)) {
+        return make_error(StatusCode::Unauthorized, "the caller holds no usable session");
+    }
+    std::shared_lock<std::shared_mutex> lock(impl_->state_mutex);
+    const detail::StateImage& image = impl_->image;
+    if (impl_->closed) {
+        return make_error(StatusCode::NotReady, "the runtime is closed");
+    }
+    if (image.health != Health::Healthy) {
+        return make_error(StatusCode::Degraded, image.health_detail);
+    }
+    const std::string who =
+        "publisher '" + actor.publisher.str() + "' incarnation " + actor.boot.hex();
+    if (actor.epoch != image.epoch) {
+        return make_error(StatusCode::StaleEpoch,
+                          "the session of " + who + " belongs to epoch " +
+                              std::to_string(actor.epoch.value) + " but the fabric is at epoch " +
+                              std::to_string(image.epoch.value));
+    }
+    const auto entry = image.authority.find({actor.publisher, actor.boot});
+    if (entry == image.authority.end()) {
+        return make_error(StatusCode::Unauthorized, who + " never held authority in this fabric");
+    }
+    if (entry->second.state != AuthorityState::Granted) {
+        return make_error(StatusCode::Fenced, who + " is " + to_string(entry->second.state));
+    }
+    if (!(entry->second.token == actor.token)) {
+        return make_error(StatusCode::Fenced, "fencing token mismatch for " + who);
+    }
+    return VoidResult{};
+}
+
 // ---------------------------------------------------------------------------------------
 // Definitions and assignments
 // ---------------------------------------------------------------------------------------
@@ -424,7 +491,7 @@ Result<Generation> FabricRuntime::define_class(const Session& actor,
     mutation.cls.generation = Generation::unset();
     auto outcome = commit_mutation(impl.store, impl.image, mutation);
     if (!outcome.ok()) {
-        record_rejection(impl.image, impl.limits, "define_class", outcome.status(), actor);
+        record_rejection(impl, "define_class", outcome.status(), actor);
         std::lock_guard<std::mutex> guard(impl.stats_mutex);
         impl.stats.mutations_rejected += 1;
         return outcome.status();
@@ -432,7 +499,7 @@ Result<Generation> FabricRuntime::define_class(const Session& actor,
     std::lock_guard<std::mutex> guard(impl.stats_mutex);
     impl.stats.mutations_accepted += 1;
     impl.stats.durable_commits += 1;
-    impl.stats.idempotent_noops += outcome.value().noop ? 1 : 0;
+    impl.stats.idempotent_noops += outcome.value().noop ? 1U : 0U;
     return outcome.value().entity_generation;
 }
 
@@ -454,7 +521,7 @@ Result<Generation> FabricRuntime::define_scope(const Session& actor,
     mutation.scope.generation = Generation::unset();
     auto outcome = commit_mutation(impl.store, impl.image, mutation);
     if (!outcome.ok()) {
-        record_rejection(impl.image, impl.limits, "define_scope", outcome.status(), actor);
+        record_rejection(impl, "define_scope", outcome.status(), actor);
         std::lock_guard<std::mutex> guard(impl.stats_mutex);
         impl.stats.mutations_rejected += 1;
         return outcome.status();
@@ -462,7 +529,7 @@ Result<Generation> FabricRuntime::define_scope(const Session& actor,
     std::lock_guard<std::mutex> guard(impl.stats_mutex);
     impl.stats.mutations_accepted += 1;
     impl.stats.durable_commits += 1;
-    impl.stats.idempotent_noops += outcome.value().noop ? 1 : 0;
+    impl.stats.idempotent_noops += outcome.value().noop ? 1U : 0U;
     return outcome.value().entity_generation;
 }
 
@@ -486,7 +553,7 @@ Result<Generation> FabricRuntime::define_policy(const Session& actor,
         const Status status = make_error(StatusCode::NotFound, "policy names scope '" +
                                                                    stamped.scope.str() +
                                                                    "' which is not defined");
-        record_rejection(impl.image, impl.limits, "define_policy", status, actor);
+        record_rejection(impl, "define_policy", status, actor);
         std::lock_guard<std::mutex> guard(impl.stats_mutex);
         impl.stats.mutations_rejected += 1;
         return status;
@@ -497,7 +564,7 @@ Result<Generation> FabricRuntime::define_policy(const Session& actor,
     mutation.policy = std::move(stamped);
     auto outcome = commit_mutation(impl.store, impl.image, mutation);
     if (!outcome.ok()) {
-        record_rejection(impl.image, impl.limits, "define_policy", outcome.status(), actor);
+        record_rejection(impl, "define_policy", outcome.status(), actor);
         std::lock_guard<std::mutex> guard(impl.stats_mutex);
         impl.stats.mutations_rejected += 1;
         return outcome.status();
@@ -505,7 +572,7 @@ Result<Generation> FabricRuntime::define_policy(const Session& actor,
     std::lock_guard<std::mutex> guard(impl.stats_mutex);
     impl.stats.mutations_accepted += 1;
     impl.stats.durable_commits += 1;
-    impl.stats.idempotent_noops += outcome.value().noop ? 1 : 0;
+    impl.stats.idempotent_noops += outcome.value().noop ? 1U : 0U;
     return outcome.value().entity_generation;
 }
 
@@ -527,7 +594,7 @@ Result<Generation> FabricRuntime::define_subject(const Session& actor,
     mutation.subject.generation = Generation::unset();
     auto outcome = commit_mutation(impl.store, impl.image, mutation);
     if (!outcome.ok()) {
-        record_rejection(impl.image, impl.limits, "define_subject", outcome.status(), actor);
+        record_rejection(impl, "define_subject", outcome.status(), actor);
         std::lock_guard<std::mutex> guard(impl.stats_mutex);
         impl.stats.mutations_rejected += 1;
         return outcome.status();
@@ -535,7 +602,7 @@ Result<Generation> FabricRuntime::define_subject(const Session& actor,
     std::lock_guard<std::mutex> guard(impl.stats_mutex);
     impl.stats.mutations_accepted += 1;
     impl.stats.durable_commits += 1;
-    impl.stats.idempotent_noops += outcome.value().noop ? 1 : 0;
+    impl.stats.idempotent_noops += outcome.value().noop ? 1U : 0U;
     return outcome.value().entity_generation;
 }
 
@@ -565,7 +632,7 @@ Result<Generation> FabricRuntime::assign(const Session& actor,
         const Status status = make_error(StatusCode::NotFound, "assignment names subject '" +
                                                                    stamped.subject.str() +
                                                                    "' which is not defined");
-        record_rejection(impl.image, impl.limits, "assign", status, actor);
+        record_rejection(impl, "assign", status, actor);
         std::lock_guard<std::mutex> guard(impl.stats_mutex);
         impl.stats.mutations_rejected += 1;
         return status;
@@ -575,7 +642,7 @@ Result<Generation> FabricRuntime::assign(const Session& actor,
         const Status status = make_error(StatusCode::NotFound, "assignment names scope '" +
                                                                    stamped.scope.str() +
                                                                    "' which is not defined");
-        record_rejection(impl.image, impl.limits, "assign", status, actor);
+        record_rejection(impl, "assign", status, actor);
         std::lock_guard<std::mutex> guard(impl.stats_mutex);
         impl.stats.mutations_rejected += 1;
         return status;
@@ -585,7 +652,7 @@ Result<Generation> FabricRuntime::assign(const Session& actor,
         const Status status = make_error(StatusCode::NotFound, "assignment names class '" +
                                                                    stamped.cls.str() +
                                                                    "' which is not defined");
-        record_rejection(impl.image, impl.limits, "assign", status, actor);
+        record_rejection(impl, "assign", status, actor);
         std::lock_guard<std::mutex> guard(impl.stats_mutex);
         impl.stats.mutations_rejected += 1;
         return status;
@@ -600,7 +667,7 @@ Result<Generation> FabricRuntime::assign(const Session& actor,
                                              "assignment names policy '" +
                                                  stamped.policy->str() +
                                                  "' which is not defined");
-            record_rejection(impl.image, impl.limits, "assign", status, actor);
+            record_rejection(impl, "assign", status, actor);
             std::lock_guard<std::mutex> guard(impl.stats_mutex);
             impl.stats.mutations_rejected += 1;
             return status;
@@ -614,7 +681,7 @@ Result<Generation> FabricRuntime::assign(const Session& actor,
     mutation.assignment = std::move(stamped);
     auto outcome = commit_mutation(impl.store, impl.image, mutation);
     if (!outcome.ok()) {
-        record_rejection(impl.image, impl.limits, "assign", outcome.status(), actor);
+        record_rejection(impl, "assign", outcome.status(), actor);
         std::lock_guard<std::mutex> guard(impl.stats_mutex);
         impl.stats.mutations_rejected += 1;
         return outcome.status();
@@ -622,7 +689,7 @@ Result<Generation> FabricRuntime::assign(const Session& actor,
     std::lock_guard<std::mutex> guard(impl.stats_mutex);
     impl.stats.mutations_accepted += 1;
     impl.stats.durable_commits += 1;
-    impl.stats.idempotent_noops += outcome.value().noop ? 1 : 0;
+    impl.stats.idempotent_noops += outcome.value().noop ? 1U : 0U;
     return outcome.value().entity_generation;
 }
 
@@ -641,11 +708,11 @@ Result<Generation> FabricRuntime::retire_assignment(const Session& actor,
         return make_error(StatusCode::NotReady, "the runtime is closed");
     }
     auto mutation = base_mutation(actor, detail::MutationOp::RetireAssignment,
-                                  std::string(reason.empty() ? "retired" : reason));
+                                  reason_or(reason, "retired", impl.limits));
     mutation.retire_target = id;
     auto outcome = commit_mutation(impl.store, impl.image, mutation);
     if (!outcome.ok()) {
-        record_rejection(impl.image, impl.limits, "retire_assignment", outcome.status(), actor);
+        record_rejection(impl, "retire_assignment", outcome.status(), actor);
         std::lock_guard<std::mutex> guard(impl.stats_mutex);
         impl.stats.mutations_rejected += 1;
         return outcome.status();
@@ -653,7 +720,7 @@ Result<Generation> FabricRuntime::retire_assignment(const Session& actor,
     std::lock_guard<std::mutex> guard(impl.stats_mutex);
     impl.stats.mutations_accepted += 1;
     impl.stats.durable_commits += 1;
-    impl.stats.idempotent_noops += outcome.value().noop ? 1 : 0;
+    impl.stats.idempotent_noops += outcome.value().noop ? 1U : 0U;
     return outcome.value().entity_generation;
 }
 
@@ -744,8 +811,12 @@ StateStats FabricRuntime::state_stats() const {
             ++stats.retired_assignments;
         }
     }
+    const PublisherId* previous = nullptr;
     for (const auto& entry : image.authority) {
-        ++stats.publishers;
+        if (previous == nullptr || !(*previous == entry.first.first)) {
+            ++stats.publishers;  // the table is ordered by publisher, then by incarnation
+            previous = &entry.first.first;
+        }
         if (entry.second.state == AuthorityState::Fenced) {
             ++stats.fenced_boots;
         }
@@ -774,14 +845,23 @@ const std::filesystem::path& FabricRuntime::state_dir() const noexcept {
 std::vector<AuditEntry> FabricRuntime::audit(std::uint32_t max_entries) const {
     std::shared_lock<std::shared_mutex> lock(impl_->state_mutex);
     const auto& entries = impl_->image.audit;
+    const auto& refusals = impl_->refusals;
     const std::uint32_t bound =
         std::min<std::uint32_t>(max_entries, impl_->limits.max_audit_return);
     std::vector<AuditEntry> out;
-    const std::size_t take = std::min<std::size_t>(bound, entries.size());
-    out.reserve(take);
-    for (std::size_t i = entries.size() - take; i < entries.size(); ++i) {
-        out.push_back(entries[i]);
+    std::size_t accepted = entries.size();
+    std::size_t refused = refusals.size();
+    out.reserve(std::min<std::size_t>(bound, accepted + refused));
+    // Newest first, then turned round: a refusal lies before the accepted change with its number.
+    while (out.size() < bound && accepted + refused > 0) {
+        if (refused > 0 &&
+            (accepted == 0 || refusals[refused - 1].sequence > entries[accepted - 1].sequence)) {
+            out.push_back(refusals[--refused]);
+        } else {
+            out.push_back(entries[--accepted]);
+        }
     }
+    std::reverse(out.begin(), out.end());
     return out;
 }
 

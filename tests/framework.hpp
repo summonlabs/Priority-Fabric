@@ -146,8 +146,8 @@ inline std::string describe(const pf::Status& status) {
 #define PF_CHECK_EQ(actual, expected)                                                    \
     do {                                                                                 \
         ++::pftest::checks();                                                            \
-        const auto& pf_actual = (actual);                                                \
-        const auto& pf_expected = (expected);                                            \
+        auto pf_actual = (actual);                                                       \
+        auto pf_expected = (expected);                                                   \
         if (!(pf_actual == pf_expected)) {                                               \
             std::ostringstream pf_stream;                                                \
             pf_stream << "CHECK_EQ failed: " #actual " == " #expected;                   \
@@ -158,8 +158,8 @@ inline std::string describe(const pf::Status& status) {
 #define PF_CHECK_NE(actual, unexpected)                                                  \
     do {                                                                                 \
         ++::pftest::checks();                                                            \
-        const auto& pf_actual = (actual);                                                \
-        const auto& pf_unexpected = (unexpected);                                        \
+        auto pf_actual = (actual);                                                       \
+        auto pf_unexpected = (unexpected);                                               \
         if (pf_actual == pf_unexpected) {                                                \
             ::pftest::report_failure(__FILE__, __LINE__,                                 \
                                      "CHECK_NE failed: " #actual " != " #unexpected);    \

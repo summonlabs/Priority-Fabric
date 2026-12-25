@@ -29,9 +29,9 @@ namespace pf::detail {
 ///   plan      -> the resulting generation is computed and recorded in the record
 ///   reserve   -> durable growth bounds are checked before anything is written
 ///   journal   -> a Pending record is appended and flushed to the platform
+///   commit    -> a Commit record naming the pending sequence is appended and flushed
 ///   perform   -> the mutation is applied to the in-memory image
 ///   verify    -> the applied generation is compared with the planned generation
-///   commit    -> a Commit record naming the pending sequence is appended and flushed
 ///   retire    -> a checkpoint folds the journal into a snapshot and drops old segments
 ///
 /// Recovery distinguishes durable configuration, committed authoritative state, unfinished
@@ -45,7 +45,8 @@ public:
         bool fsync = true;
         /// Take an exclusive lock on the state directory. Two live writers on one store would
         /// each believe they own the journal; the lock makes that impossible instead of
-        /// merely unlikely.
+        /// merely unlikely. Without the lock the store can only be read: nothing is created,
+        /// repaired or appended.
         bool exclusive_lock = true;
     };
 
@@ -91,23 +92,40 @@ private:
         std::uint64_t snapshot_bytes = 0;
     };
 
+    /// What one pass over the files found. Replaying never changes a file.
+    struct Replay {
+        IntegrityReport report;
+        std::uint32_t first_segment = 0;  ///< the first segment the manifest names
+        std::uint32_t last_segment = 0;   ///< the segment appending continues in
+    };
+
     [[nodiscard]] static Result<Manifest> read_manifest(const Options& options,
                                                         const std::string& key);
     [[nodiscard]] static VoidResult write_manifest(const Options& options, const std::string& key,
                                                    const Manifest& manifest);
     [[nodiscard]] VoidResult append_record(const std::string& record);
-    [[nodiscard]] VoidResult write_snapshot(const StateImage& image);
+    [[nodiscard]] VoidResult write_snapshot(const std::string& payload, const Digest& digest);
     [[nodiscard]] static Result<StateImage> read_snapshot(const Options& options,
                                                           const std::string& key,
                                                           const Manifest& manifest);
-    [[nodiscard]] static Result<IntegrityReport> replay(const Options& options,
-                                                        const std::string& key,
-                                                        StateImage& image);
+    [[nodiscard]] static Result<Replay> replay(const Options& options, const std::string& key,
+                                               StateImage& image);
+    /// The same, repeated for a reader without the lock until no write interfered.
+    [[nodiscard]] static Result<Replay> replay_settled(const Options& options,
+                                                       const std::string& key, StateImage& image);
+    /// Indexes of the journal segment files in \p directory, ascending.
+    [[nodiscard]] static Result<std::vector<std::uint32_t>> list_segments(
+        const std::filesystem::path& directory);
+    /// Opens segment \p index, created when missing, and appends to it from now on.
+    [[nodiscard]] VoidResult start_segment(std::uint32_t index);
+    [[nodiscard]] VoidResult start_next_segment();
+    void close_segment() noexcept;
     [[nodiscard]] VoidResult roll_segment_if_needed();
     void recompute_durable_bytes();
 
     Options options_{};
     std::string key_;
+    std::uint32_t first_segment_ = 0;
     std::uint32_t segment_index_ = 0;
     std::uint64_t segment_bytes_ = 0;
     std::uint64_t durable_bytes_ = 0;

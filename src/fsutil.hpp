@@ -17,6 +17,10 @@
 
 namespace pf::fsutil {
 
+/// The path as UTF-8 text for messages and name checks. Never fails on a name that the
+/// platform's narrow encoding cannot express.
+[[nodiscard]] std::string path_text(const std::filesystem::path& path);
+
 /// Owns a platform file handle. Closes on destruction; never copies.
 class File {
 public:
@@ -49,6 +53,11 @@ private:
 [[nodiscard]] VoidResult read_exact(File& file, void* data, std::size_t size);
 [[nodiscard]] VoidResult flush_to_platform(File& file);
 [[nodiscard]] Result<std::uint64_t> file_size(const std::filesystem::path& path);
+/// Flushes without reporting, for a file that is about to be released.
+void flush_quietly(File& file) noexcept;
+/// Makes the names inside \p directory durable where that is a separate step.
+[[nodiscard]] VoidResult sync_directory(const std::filesystem::path& directory);
+/// Cuts the file to \p size and flushes the result.
 [[nodiscard]] VoidResult truncate_file(const std::filesystem::path& path, std::uint64_t size);
 
 /// Reads at most \p max_bytes. A file larger than the bound is refused rather than
@@ -63,7 +72,9 @@ private:
 
 [[nodiscard]] VoidResult remove_file(const std::filesystem::path& path);
 [[nodiscard]] VoidResult ensure_directory(const std::filesystem::path& path);
-[[nodiscard]] bool exists(const std::filesystem::path& path) noexcept;
+/// True when something exists at \p path, false when nothing does. A path that cannot be
+/// examined is an error, never a missing file.
+[[nodiscard]] Result<bool> probe(const std::filesystem::path& path);
 
 /// Total size of the regular files directly inside \p directory. Bounded by
 /// \p max_entries; exceeding the bound is reported, never truncated silently.

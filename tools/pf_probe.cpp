@@ -6,10 +6,16 @@
 // scripted exchange against a running node and exits with a status that says whether the
 // exchange behaved as asked. It is also usable by hand against a live node.
 
+#include <cctype>
+#include <charconv>
 #include <chrono>
+#include <cstdint>
 #include <cstdlib>
 #include <iostream>
+#include <set>
 #include <string>
+#include <string_view>
+#include <system_error>
 #include <thread>
 
 #include "priority_fabric/client.hpp"
@@ -57,7 +63,27 @@ void usage() {
         "  --hold-ms N --json --version --help\n";
 }
 
+/// A whole decimal number up to \p highest. "1x", "-1" and an empty text are refused.
+bool to_number(const std::string& text, std::uint64_t highest, std::uint64_t& out) {
+    const char* const end = text.data() + text.size();
+    std::uint64_t value = 0;
+    const auto parsed = std::from_chars(text.data(), end, value);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || value > highest) {
+        return false;
+    }
+    out = value;
+    return true;
+}
+
+constexpr std::uint64_t kLongestHoldMs = 315360000000ull;
+
+/// Modes that end with a question and can therefore compare or print the answer.
+bool asks(const std::string& mode) {
+    return mode == "publish" || mode == "query" || mode == "takeover";
+}
+
 bool parse(int argc, char** argv, Arguments& arguments) {
+    std::set<std::string> given;
     for (int i = 1; i < argc; ++i) {
         const std::string flag(argv[i]);
         const auto next = [&](std::string& out) {
@@ -68,6 +94,10 @@ bool parse(int argc, char** argv, Arguments& arguments) {
             out = argv[++i];
             return true;
         };
+        if (!given.insert(flag).second) {
+            std::cerr << "pf_probe: " << flag << " is given twice\n";
+            return false;
+        }
         if (flag == "--help" || flag == "-h") {
             usage();
             std::exit(0);
@@ -83,7 +113,12 @@ bool parse(int argc, char** argv, Arguments& arguments) {
             if (!next(value)) {
                 return false;
             }
-            arguments.port = static_cast<std::uint16_t>(std::strtoul(value.c_str(), nullptr, 10));
+            std::uint64_t port = 0;
+            if (!to_number(value, 65535, port)) {
+                std::cerr << "pf_probe: '" << value << "' is not a port\n";
+                return false;
+            }
+            arguments.port = static_cast<std::uint16_t>(port);
         } else if (flag == "--host") {
             if (!next(arguments.host)) {
                 return false;
@@ -105,7 +140,10 @@ bool parse(int argc, char** argv, Arguments& arguments) {
             if (!next(value)) {
                 return false;
             }
-            arguments.hold_ms = std::strtoull(value.c_str(), nullptr, 10);
+            if (!to_number(value, kLongestHoldMs, arguments.hold_ms)) {
+                std::cerr << "pf_probe: '" << value << "' is not a time in milliseconds\n";
+                return false;
+            }
         } else if (flag == "--json") {
             arguments.json = true;
         } else {
@@ -115,6 +153,16 @@ bool parse(int argc, char** argv, Arguments& arguments) {
     }
     if (arguments.mode.empty() || arguments.port == 0) {
         std::cerr << "pf_probe: --mode and --port are required\n";
+        return false;
+    }
+    if (!asks(arguments.mode) && arguments.mode != "hold" && arguments.mode != "garbage" &&
+        arguments.mode != "stats" && arguments.mode != "integrity") {
+        std::cerr << "pf_probe: unknown mode '" << arguments.mode << "'\n";
+        return false;
+    }
+    if (!asks(arguments.mode) && (!arguments.expect.empty() || arguments.json)) {
+        std::cerr << "pf_probe: mode '" << arguments.mode
+                  << "' asks no question, so --expect and --json do not apply\n";
         return false;
     }
     return true;
@@ -193,7 +241,7 @@ bool define_world(pf::NodeClient& client) {
     return true;
 }
 
-int run_garbage(std::uint16_t port) {
+int run_garbage(const std::string& host, std::uint16_t port) {
 #if defined(_WIN32)
     WSADATA data{};
     (void)::WSAStartup(MAKEWORD(2, 2), &data);
@@ -214,7 +262,14 @@ int run_garbage(std::uint16_t port) {
         sockaddr_in address{};
         address.sin_family = AF_INET;
         address.sin_port = htons(port);
-        ::inet_pton(AF_INET, "127.0.0.1", &address.sin_addr);
+        if (::inet_pton(AF_INET, host.c_str(), &address.sin_addr) != 1) {
+#if defined(_WIN32)
+            ::closesocket(handle);
+#else
+            ::close(handle);
+#endif
+            return fail("the garbage mode needs a numeric IPv4 address");
+        }
 #if defined(_WIN32)
         const int connected =
             ::connect(handle, reinterpret_cast<sockaddr*>(&address), sizeof(address));
@@ -280,7 +335,8 @@ int run_garbage(std::uint16_t port) {
             const int n = ::send(handle, frame.data() + written,
                                  static_cast<int>(frame.size() - written), 0);
 #else
-            const ssize_t n = ::send(handle, frame.data() + written, frame.size() - written, 0);
+            const ssize_t n = ::send(handle, frame.data() + written, frame.size() - written,
+                                     MSG_NOSIGNAL);
 #endif
             if (n <= 0) {
                 break;
@@ -304,16 +360,9 @@ int run_garbage(std::uint16_t port) {
     return 0;
 }
 
-}  // namespace
-
-int main(int argc, char** argv) {
-    Arguments arguments;
-    if (!parse(argc, argv, arguments)) {
-        return 2;
-    }
-
+int run(const Arguments& arguments) {
     if (arguments.mode == "garbage") {
-        return run_garbage(arguments.port);
+        return run_garbage(arguments.host, arguments.port);
     }
 
     pf::NodeClient client;
@@ -366,11 +415,11 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    if (!define_world(client)) {
-        return fail("could not define the probe world");
-    }
-
+    // A query only asks: it leaves the node as it found it.
     if (arguments.mode == "publish" || arguments.mode == "takeover") {
+        if (!define_world(client)) {
+            return fail("could not define the probe world");
+        }
         pf::PriorityAssignment assignment;
         assignment.id = assignment_id("probe.assignment");
         assignment.subject = subject_id("probe.subject");
@@ -409,4 +458,20 @@ int main(int argc, char** argv) {
     std::cout << "probe result=ok mode=" << arguments.mode << std::endl;
     client.disconnect();
     return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    Arguments arguments;
+    if (!parse(argc, argv, arguments)) {
+        return 2;
+    }
+    const int code = run(arguments);
+    std::cout.flush();
+    if (!std::cout) {
+        std::cerr << "pf_probe: the output could not be written\n";
+        return code == 0 ? 1 : code;
+    }
+    return code;
 }

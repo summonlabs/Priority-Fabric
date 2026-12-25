@@ -55,11 +55,6 @@ Result<CanonicalId> canonicalize_id(std::string_view raw, const Limits& limits) 
                           "identifier exceeds the maximum raw length of " +
                               std::to_string(kMaxRawIdBytes) + " bytes");
     }
-    if (!is_printable_text(raw)) {
-        return make_error(StatusCode::MalformedId,
-                          "identifier contains control or non-UTF-8 bytes");
-    }
-
     std::size_t begin = 0;
     std::size_t end = raw.size();
     while (begin < end && is_ascii_space(raw[begin])) {
@@ -73,6 +68,10 @@ Result<CanonicalId> canonicalize_id(std::string_view raw, const Limits& limits) 
     }
 
     std::string_view body = raw.substr(begin, end - begin);
+    if (!is_printable_text(body)) {
+        return make_error(StatusCode::MalformedId,
+                          "identifier contains control or non-UTF-8 bytes");
+    }
     if (body.front() == '/') {
         body.remove_prefix(1);
     }

@@ -53,9 +53,9 @@ public:
         address.sin_family = AF_INET;
         address.sin_port = htons(port);
         ::inet_pton(AF_INET, "127.0.0.1", &address.sin_addr);
-        if (handle_ >= 0 && ::connect(handle_, reinterpret_cast<sockaddr*>(&address),
+        if (handle_ >= 0 && ::connect(static_cast<int>(handle_), reinterpret_cast<sockaddr*>(&address),
                                       sizeof(address)) != 0) {
-            ::close(handle_);
+            ::close(static_cast<int>(handle_));
             handle_ = -1;
         }
 #endif
@@ -66,7 +66,7 @@ public:
 #if defined(_WIN32)
             ::closesocket(static_cast<SOCKET>(handle_));
 #else
-            ::close(handle_);
+            ::close(static_cast<int>(handle_));
 #endif
         }
     }
@@ -88,7 +88,7 @@ public:
                        static_cast<int>(bytes.size() - sent), 0);
 #else
             const ssize_t written =
-                ::send(handle_, bytes.data() + sent, bytes.size() - sent, 0);
+                ::send(static_cast<int>(handle_), bytes.data() + sent, bytes.size() - sent, 0);
 #endif
             if (written <= 0) {
                 return false;
@@ -460,7 +460,13 @@ PF_TEST(transport, a_node_refuses_a_non_loopback_bind_without_the_override) {
     auto listened = node.listen(options);
     PF_REQUIRE_FAILS(listened, pf::StatusCode::Unauthorized);
 
+    // The override lifts exactly this refusal. An address of the documentation range belongs to
+    // no machine, so the bind itself fails and no firewall has to ask anybody.
     options.allow_non_loopback = true;
+    options.bind_address = "192.0.2.1";
+    PF_REQUIRE_FAILS(node.listen(options), pf::StatusCode::TransportError);
+
+    options.bind_address = "127.0.0.1";
     auto allowed = node.listen(options);
     PF_REQUIRE_OK(allowed);
     node.stop();

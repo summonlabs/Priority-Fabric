@@ -47,7 +47,7 @@ Result<std::vector<Id>> decode_id_list(Decoder& decoder, std::uint32_t max_entri
 
 void encode_precedence(Encoder& encoder, const PrecedenceRank& rank) {
     encoder.boolean(rank.assigned);
-    encoder.u32(rank.value);
+    encoder.u32(rank.assigned ? rank.value : 0u);
 }
 
 Result<PrecedenceRank> decode_precedence(Decoder& decoder) {
@@ -60,6 +60,10 @@ Result<PrecedenceRank> decode_precedence(Decoder& decoder) {
         return value.status();
     }
     if (!assigned.value()) {
+        if (value.value() != 0) {
+            return make_error(StatusCode::ProtocolError,
+                              "an undeclared precedence rank carries a value");
+        }
         return PrecedenceRank::undeclared();
     }
     if (value.value() > PrecedenceRank::kMaxRank) {
@@ -606,6 +610,10 @@ Result<AuditEntry> decode_audit_entry(Decoder& decoder) {
         return provenance.status();
     }
     entry.provenance = provenance.value();
+    auto provenance_end = provenance_decoder.finish();
+    if (!provenance_end.ok()) {
+        return provenance_end.status();
+    }
     auto generation = decoder.u64();
     if (!generation.ok()) {
         return generation.status();
@@ -668,6 +676,9 @@ Result<PriorityQuery> decode_query(const std::string& payload, const Limits& lim
     }
     if (has_epoch.value()) {
         query.as_of_epoch = FabricEpoch{epoch.value()};
+    } else if (epoch.value() != 0) {
+        return make_error(StatusCode::ProtocolError,
+                          "a query without an epoch condition carries an epoch");
     }
     auto policy_generation = decoder.u64();
     if (!policy_generation.ok()) {
@@ -1056,7 +1067,7 @@ Result<PriorityDecision> decode_decision(const std::string& payload, const Limit
         return reason.status();
     }
     decision.reason = std::move(reason.value());
-    auto resolution = decoder.str(64);
+    auto resolution = decoder.str(limits.max_id_length + 64u);  // may name the policy
     if (!resolution.ok()) {
         return resolution.status();
     }

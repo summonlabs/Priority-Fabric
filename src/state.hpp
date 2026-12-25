@@ -148,6 +148,9 @@ struct Mutation {
 [[nodiscard]] VoidResult validate_mutation(const StateImage& image, const Mutation& mutation,
                                            bool replay);
 
+/// Checks that the incarnation named by \p mutation holds current authority.
+[[nodiscard]] VoidResult check_authority(const StateImage& image, const Mutation& mutation);
+
 /// Applies a validated mutation. Fails when the mutation cannot be applied at all.
 [[nodiscard]] VoidResult apply_mutation(StateImage& image, const Mutation& mutation, bool replay);
 

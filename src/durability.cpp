@@ -18,6 +18,9 @@ namespace {
 /// a hostile 256 MiB segment of minimum-size records cannot exhaust memory.
 constexpr std::uint64_t kMaxRecordsPerSegment = 4'000'000ull;
 
+/// Payload of a Commit record: the confirmed sequence and the digest of its payload.
+constexpr std::uint64_t kCommitPayloadBytes = 8 + Digest::kSize;
+
 /// Fixed store key length in bytes.
 constexpr std::size_t kStoreKeyBytes = 32;
 
@@ -35,24 +38,11 @@ std::uint64_t read_le(const std::uint8_t* data, std::size_t width) noexcept {
     return value;
 }
 
-int hex_value(char c) noexcept {
-    if (c >= '0' && c <= '9') {
-        return c - '0';
-    }
-    if (c >= 'a' && c <= 'f') {
-        return c - 'a' + 10;
-    }
-    if (c >= 'A' && c <= 'F') {
-        return c - 'A' + 10;
-    }
-    return -1;
-}
-
 std::string encode_key_file(const std::string& key) {
     std::string out;
     append_le(out, DurableLayout::kKeyMagic, 4);
     append_le(out, PRIORITY_FABRIC_FORMAT_VERSION, 2);
-    append_le(out, static_cast<std::uint64_t>(key.size()), 4);
+    append_le(out, key.size(), 4);
     out.append(key);
     const std::uint32_t crc = crc32c(out.data(), out.size());
     append_le(out, crc, 4);
@@ -92,6 +82,42 @@ Result<std::string> decode_key_file(const std::string& content) {
                               std::to_string(kStoreKeyBytes));
     }
     return content.substr(4 + 2 + 4, static_cast<std::size_t>(length));
+}
+
+/// True when a complete record that verifies under \p key starts at \p offset.
+bool verified_record_at(const std::string& data, std::size_t offset, const std::string& key) {
+    const std::size_t remaining = data.size() - offset;
+    if (remaining < DurableLayout::kRecordOverheadBytes) {
+        return false;
+    }
+    const auto* bytes = reinterpret_cast<const std::uint8_t*>(data.data()) + offset;
+    if (read_le(bytes, 4) != DurableLayout::kJournalMagic) {
+        return false;
+    }
+    const std::uint64_t length = read_le(bytes + 16, 4);
+    if (length > remaining - DurableLayout::kRecordOverheadBytes) {
+        return false;
+    }
+    const std::string_view record(data.data() + offset,
+                                  DurableLayout::kRecordHeaderBytes +
+                                      static_cast<std::size_t>(length));
+    const std::string mac = record_mac(key, record.substr(0, DurableLayout::kRecordHeaderBytes),
+                                       record.substr(DurableLayout::kRecordHeaderBytes));
+    return constant_time_equal(bytes + record.size(),
+                               reinterpret_cast<const std::uint8_t*>(mac.data()),
+                               DurableLayout::kRecordMacBytes);
+}
+
+/// True when the bytes from \p offset to the end cannot be what a crash during the last append
+/// leaves behind, because an intact record follows further on.
+bool record_follows(const std::string& data, std::size_t offset, const std::string& key) {
+    for (std::size_t at = data.find("PFJ1", offset + 1); at != std::string::npos;
+         at = data.find("PFJ1", at + 1)) {
+        if (verified_record_at(data, at, key)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 }  // namespace
@@ -176,7 +202,7 @@ std::string encode_journal_record(RecordKind kind, std::uint64_t sequence,
     append_le(header, PRIORITY_FABRIC_FORMAT_VERSION, 2);
     append_le(header, static_cast<std::uint64_t>(kind), 2);
     append_le(header, sequence, 8);
-    append_le(header, static_cast<std::uint64_t>(payload.size()), 4);
+    append_le(header, payload.size(), 4);
     append_le(header, static_cast<std::uint64_t>(crc32c(payload.data(), payload.size())), 4);
 
     std::string record;
@@ -205,25 +231,33 @@ Result<JournalScanResult> scan_journal_segment(const std::filesystem::path& path
 
     while (offset < data.size()) {
         if (result.records.size() >= kMaxRecordsPerSegment) {
+            ++result.integrity_failures;
             result.failure_detail = "segment holds more than " +
                                     std::to_string(kMaxRecordsPerSegment) + " records";
-            result.trailing_bytes = static_cast<std::uint64_t>(data.size()) - offset;
+            result.trailing_bytes = data.size() - offset;
             return result;
         }
-        const std::uint64_t remaining = static_cast<std::uint64_t>(data.size()) - offset;
+        const std::uint64_t remaining = data.size() - offset;
         if (remaining < DurableLayout::kRecordHeaderBytes) {
             result.trailing_bytes = remaining;
             return result;
         }
         const std::uint8_t* header = bytes + offset;
         if (read_le(header, 4) != DurableLayout::kJournalMagic) {
+            result.trailing_bytes = remaining;
+            if (data.find_first_not_of('\0', static_cast<std::size_t>(offset)) ==
+                std::string::npos) {
+                // The file grew but the data of the last append never reached the platform.
+                return result;
+            }
+            ++result.integrity_failures;
             result.failure_detail =
                 "journal record at offset " + std::to_string(offset) + " has a wrong magic value";
-            result.trailing_bytes = remaining;
             return result;
         }
         const std::uint64_t format = read_le(header + 4, 2);
         if (format != PRIORITY_FABRIC_FORMAT_VERSION) {
+            ++result.integrity_failures;
             result.failure_detail = "journal record at offset " + std::to_string(offset) +
                                     " declares format version " + std::to_string(format) +
                                     "; this build implements " +
@@ -234,6 +268,7 @@ Result<JournalScanResult> scan_journal_segment(const std::filesystem::path& path
         const std::uint64_t kind_value = read_le(header + 6, 2);
         if (kind_value != static_cast<std::uint64_t>(RecordKind::Pending) &&
             kind_value != static_cast<std::uint64_t>(RecordKind::Commit)) {
+            ++result.integrity_failures;
             result.failure_detail = "journal record at offset " + std::to_string(offset) +
                                     " declares an unknown kind " + std::to_string(kind_value);
             result.trailing_bytes = remaining;
@@ -244,6 +279,7 @@ Result<JournalScanResult> scan_journal_segment(const std::filesystem::path& path
         const std::uint32_t declared_crc = static_cast<std::uint32_t>(read_le(header + 20, 4));
 
         if (payload_length > limits.max_record_payload) {
+            ++result.integrity_failures;
             result.failure_detail = "journal record at offset " + std::to_string(offset) +
                                     " declares a payload of " + std::to_string(payload_length) +
                                     " bytes, limit is " +
@@ -254,8 +290,15 @@ Result<JournalScanResult> scan_journal_segment(const std::filesystem::path& path
 
         const std::uint64_t total = journal_record_bytes(payload_length);
         if (total == 0 || remaining < total) {
-            // A short tail: either a torn write during append, or a truncated file.
+            // A short tail is a torn write during append, unless the length itself is damaged.
             result.trailing_bytes = remaining;
+            if ((kind_value == static_cast<std::uint64_t>(RecordKind::Commit) &&
+                 payload_length != kCommitPayloadBytes) ||
+                record_follows(data, static_cast<std::size_t>(offset), key)) {
+                ++result.integrity_failures;
+                result.failure_detail = "journal record at offset " + std::to_string(offset) +
+                                        " declares a length that does not match the segment";
+            }
             return result;
         }
 
@@ -303,7 +346,11 @@ Result<JournalScanResult> scan_journal_segment(const std::filesystem::path& path
 
 Result<std::string> read_store_key(const std::filesystem::path& state_dir) {
     const std::filesystem::path path = state_dir / DurableLayout::kKeyName;
-    if (!fsutil::exists(path)) {
+    const auto present = fsutil::probe(path);
+    if (!present.ok()) {
+        return present.status();
+    }
+    if (!present.value()) {
         return make_error(StatusCode::NotFound,
                           "state directory has no " + std::string(DurableLayout::kKeyName) +
                               "; refusing to open an unauthenticated store");
@@ -317,7 +364,11 @@ Result<std::string> read_store_key(const std::filesystem::path& state_dir) {
 
 Result<std::string> create_store_key(const std::filesystem::path& state_dir) {
     const std::filesystem::path path = state_dir / DurableLayout::kKeyName;
-    if (fsutil::exists(path)) {
+    const auto present = fsutil::probe(path);
+    if (!present.ok()) {
+        return present.status();
+    }
+    if (present.value()) {
         return make_error(StatusCode::AlreadyExists,
                           "state directory already holds a store key; refusing to replace it");
     }

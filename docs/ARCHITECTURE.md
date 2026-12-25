@@ -99,14 +99,14 @@ code runs while the state lock is held, and nothing in the runtime re-enters a p
 inside a lock.
 
 The node adds a bookkeeping mutex for its worker list. `stop()` takes what it needs from that
-mutex, releases it and joins workers outside it, because a worker takes the same mutex on its way
-out and holding it would deadlock the very work being awaited. A worker that somehow asked for
-shutdown detaches itself instead of trying to join itself.
+mutex, releases it and joins threads outside it, because the accept loop takes the same mutex and
+holding it would deadlock the very work being awaited.
 
 ## Shutdown
 
-`FabricNode::stop()` stops accepting, closes the listener, shuts down every live socket so
-blocked reads return, joins every worker, and only then closes the runtime. A second caller waits
+`FabricNode::stop()` sets one flag that every waiting call looks at, ends the accept loop, joins
+every worker, and only then closes the runtime. A socket is used and closed by its own thread
+only; an answer that is already on its way gets a moment to leave. A second caller waits
 for the first instead of racing it. Cancelled work cannot report success: a connection that
 disappears mid-request has its reply dropped and its mutations either committed before the
 authoritative boundary or not committed at all.

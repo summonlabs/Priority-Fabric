@@ -58,6 +58,8 @@ public:
         /// Refuse the Shutdown operation from the wire. Off by default so that a harness can
         /// stop a node politely; a real deployment turns it off and stops the process instead.
         bool allow_remote_shutdown = true;
+        /// Connections served at the same time, at least one. Limits::max_connections applies
+        /// too; the smaller of the two decides.
         std::uint32_t max_connections = 64;
         /// Bounded idle timeout in milliseconds for a connection with no request in flight.
         /// Zero disables the idle check entirely.
@@ -72,10 +74,12 @@ public:
     FabricNode& operator=(FabricNode&&) noexcept;
 
     /// Opens the store, binds the listener and reports the resolved port. Does not start
-    /// serving; call serve() (blocking) or start() (background thread).
+    /// serving; call serve() (blocking) or start() (background thread). A stopped node can
+    /// listen again. A call that fails leaves nothing open.
     [[nodiscard]] VoidResult listen(const Options& options);
 
-    /// Accept loop. Runs in the calling thread until stop() is called.
+    /// Accept loop. Runs in the calling thread until stop() is called or a Shutdown request
+    /// was answered.
     [[nodiscard]] VoidResult serve();
 
     /// Runs serve() on a background thread.
@@ -98,14 +102,6 @@ public:
 
 private:
     struct Impl;
-
-    /// Serves one connection until the peer leaves, the node stops, or a bound trips. Takes
-    /// the raw handle so that no internal socket type appears in this header.
-    void handle_connection(std::intptr_t socket_handle);
-    [[nodiscard]] VoidResult send_error(std::intptr_t socket_handle, std::uint64_t request_id,
-                                        StatusCode code, std::string_view message);
-    [[nodiscard]] Result<std::string> dispatch(const FrameHeader& frame,
-                                               const std::string& payload);
 
     std::unique_ptr<Impl> impl_;
 };

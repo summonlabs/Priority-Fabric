@@ -81,6 +81,8 @@ different classes.
 * A scope or policy may declare `HigherPrecedence`, in which case the highest declared rank wins,
   or `AssignmentIdOrder`, in which case the lexicographically smallest assignment identifier
   wins. Both are deterministic because ranks are unique and identifiers are unique.
+* A policy whose scope was redefined after the policy resolves nothing: the conflict is denied
+  until the policy is published again.
 * A caller may set `strict_conflicts`, which denies regardless of policy.
 * Losers are reported in `decision.superseded` with the rule that displaced them.
 
@@ -96,7 +98,8 @@ and the outcome becomes `ASSIGNED` with resolution `policy_default`.
 
 If the declared default names a class that is not registered, or is not visible under the
 effective policy, the fabric reports `UNKNOWN` with reason `default_class_unavailable`. It does
-not substitute another class.
+not substitute another class. The same holds for a default declared by a policy whose scope was
+redefined after the policy: publishing the policy again binds it to the scope as it is now.
 
 ## Stale versus fenced
 
@@ -107,7 +110,7 @@ The distinction is deliberate and a consumer should treat the two differently.
 | Reason code | Meaning |
 | --- | --- |
 | `subject_generation_stale` | The subject was redefined after the assignment bound it |
-| `scope_generation_stale` | The scope was redefined |
+| `scope_generation_stale` | The scope was redefined, or the scope of the policy the assignment names |
 | `class_generation_stale` | The class was redefined |
 | `policy_generation_stale` | The policy was redefined |
 | `assignment_retired` | The assignment was retired; the reason is reported |
@@ -142,6 +145,9 @@ refusal was authority-related and `STALE` otherwise.
 * if the fabric does not accept new publishers, an unknown publisher is refused and the epoch is
   **not** moved as a side effect.
 
+At most `max_boots_per_publisher` incarnations of a publisher stay on record. A new one makes room
+by dropping the oldest that ended; a fenced incarnation always stays, because its fence is final.
+
 `fence` marks a specific incarnation permanently unusable. `advance_epoch` moves the epoch and
 expires every grant made under an earlier one.
 
@@ -157,6 +163,10 @@ identifier and text lengths, scope and inheritance depth, parents per entity, cl
 explanation steps per query, journal record and transport frame sizes, durable growth, connections
 and requests per connection. Values above the compiled ceiling are refused when a runtime is
 opened, and a caller may only lower them.
+
+A question covered by more usable assignments than `max_query_steps` is `REJECTED` with reason
+`evidence_scan_budget_exhausted`, because the evidence left out could decide otherwise. Refused
+evidence beyond the same bound is counted, and the last listed note carries that code.
 
 ## Determinism
 

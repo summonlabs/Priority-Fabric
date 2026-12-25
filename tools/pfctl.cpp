@@ -5,12 +5,17 @@
 // pfctl: the operator's command line over a fabric state directory. It speaks the public
 // runtime API, never the durable format, so it cannot bypass a single validation.
 
+#include <algorithm>
+#include <charconv>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <initializer_list>
 #include <iostream>
 #include <optional>
-#include <sstream>
 #include <string>
+#include <string_view>
+#include <system_error>
 #include <vector>
 
 #include "priority_fabric/runtime.hpp"
@@ -59,9 +64,10 @@ struct Options {
     std::vector<std::string> positional;
     std::vector<std::string> classes;
     std::vector<std::string> parents;
+    /// Every option as it was given, to refuse what a command would not use.
+    std::vector<std::string> given;
     std::string state = "pf-state";
     std::string id;
-    std::string parent;
     std::string scope;
     std::string cls;
     std::string subject;
@@ -111,6 +117,16 @@ bool parse(int argc, char** argv, Options& options) {
             }
             return true;
         };
+        if (!flag.empty() && flag[0] == '-') {
+            const bool repeatable =
+                flag == "--class" || flag == "--parent" || flag == "--inherits";
+            if (!repeatable && std::find(options.given.begin(), options.given.end(), flag) !=
+                                   options.given.end()) {
+                std::cerr << "pfctl: " << flag << " is given twice\n";
+                return false;
+            }
+            options.given.push_back(flag);
+        }
         if (flag == "--help" || flag == "-h") {
             usage();
             std::exit(0);
@@ -131,7 +147,9 @@ bool parse(int argc, char** argv, Options& options) {
         } else if (flag == "--id") {
             if (!value(options.id)) return false;
         } else if (flag == "--parent") {
-            if (!value(options.parent)) return false;
+            std::string parent;
+            if (!value(parent)) return false;
+            options.parents.push_back(parent);
         } else if (flag == "--inherits") {
             if (!list(options.inherits)) return false;
         } else if (flag == "--scope") {
@@ -179,16 +197,15 @@ bool parse(int argc, char** argv, Options& options) {
     return true;
 }
 
+/// A whole decimal number. "1x", "-1", an empty text and anything too large are refused.
 std::optional<std::uint64_t> to_number(const std::string& text) {
-    if (text.empty()) {
+    const char* const end = text.data() + text.size();
+    std::uint64_t value = 0;
+    const auto parsed = std::from_chars(text.data(), end, value);
+    if (parsed.ec != std::errc{} || parsed.ptr != end) {
         return std::nullopt;
     }
-    for (char c : text) {
-        if (c < '0' || c > '9') {
-            return std::nullopt;
-        }
-    }
-    return std::strtoull(text.c_str(), nullptr, 10);
+    return value;
 }
 
 int fail(const std::string& what) {
@@ -198,30 +215,180 @@ int fail(const std::string& what) {
 
 /// The command line tool is one logical publisher. Its boot id is derived from the state
 /// directory so that consecutive invocations resume the same incarnation instead of fencing
-/// everything the previous invocation published.
+/// everything the previous invocation published. "state", "./state" and "state/" are one
+/// directory and therefore one incarnation.
 pf::BootId cli_boot(const std::filesystem::path& state) {
     std::error_code ec;
-    const auto absolute = std::filesystem::absolute(state, ec);
-    return pf::BootId::from_seed("pfctl/" + (ec ? state.string() : absolute.string()));
+    auto absolute = std::filesystem::absolute(state, ec);
+    if (ec) {
+        absolute = state;
+    }
+    absolute = absolute.lexically_normal();
+    if (!absolute.has_filename() && absolute.has_parent_path() && absolute.has_relative_path()) {
+        absolute = absolute.parent_path();
+    }
+    return pf::BootId::from_seed("pfctl/" + absolute.string());
 }
 
-bool open_runtime(const Options& options, bool create, pf::FabricRuntime& runtime,
-                  pf::Session& session) {
+/// What a command does with the state directory.
+enum class Access {
+    Read,   ///< looks at it, leaves it as it is
+    Query,  ///< asks a question; what this tool published counts again
+    Write   ///< changes it, creates it when missing
+};
+
+/// Opens the state directory. \p problem says why that failed.
+bool open_runtime(const Options& options, Access access, pf::FabricRuntime& runtime,
+                  pf::Session& session, std::string& problem) {
     pf::FabricRuntime::Options runtime_options;
     runtime_options.state_dir = options.state;
-    runtime_options.create_if_missing = create;
+    runtime_options.create_if_missing = access == Access::Write;
     runtime_options.exclusive_lock = !options.shared;
     auto opened = pf::FabricRuntime::open(runtime_options);
     if (!opened.ok()) {
+        problem = "cannot open the fabric state at '" + options.state +
+                  "': " + opened.status().to_string();
         return false;
     }
     runtime = std::move(opened.value());
-    auto granted = runtime.grant_authority(
-        pf::PublisherId::parse(kPublisherId, runtime.limits()).value(), cli_boot(options.state));
+
+    const auto publisher = pf::PublisherId::parse(kPublisherId, runtime.limits()).value();
+    const pf::BootId boot = cli_boot(options.state);
+    if (access != Access::Write) {
+        // Asking for authority is a write. A command that only looks does without it, and so
+        // does every command that shares the directory with a live node. A question asks for it
+        // when this tool has published before, because its evidence counts only then.
+        if (access == Access::Query && !options.shared &&
+            runtime.authority_state(publisher, boot).ok()) {
+            auto granted = runtime.grant_authority(publisher, boot);
+            const pf::StatusCode code = granted.status().code();
+            if (granted.ok()) {
+                session = granted.value();
+            } else if (code != pf::StatusCode::Degraded && code != pf::StatusCode::Fenced) {
+                // The answer itself says so when the store is damaged or this tool is fenced.
+                problem = "no authority over the fabric state at '" + options.state +
+                          "': " + granted.status().to_string();
+                return false;
+            }
+        }
+        return true;
+    }
+    auto granted = runtime.grant_authority(publisher, boot);
     if (!granted.ok()) {
+        problem = "no authority over the fabric state at '" + options.state +
+                  "': " + granted.status().to_string();
         return false;
     }
     session = granted.value();
+    return true;
+}
+
+/// The options a command uses. False for a command that does not exist.
+bool options_of(const std::string& group, const std::string& action,
+                std::vector<std::string_view>& allowed) {
+    const auto uses = [&allowed](std::initializer_list<std::string_view> names) {
+        allowed.assign(names);
+        return true;
+    };
+    if (group == "class" || group == "scope" || group == "policy" || group == "subject") {
+        if (action == "list") {
+            return uses({});
+        }
+        if (action != "define") {
+            return false;
+        }
+        if (group == "class") {
+            return uses({"--id", "--precedence", "--kind", "--inherits", "--description",
+                         "--privileged"});
+        }
+        if (group == "scope") {
+            return uses({"--id", "--parent", "--conflict", "--unknown-default", "--no-override",
+                         "--description"});
+        }
+        if (group == "policy") {
+            return uses({"--id", "--scope", "--class", "--conflict", "--unknown-default",
+                         "--allow-unattributed", "--description"});
+        }
+        return uses({"--id", "--parent", "--inherits", "--description"});
+    }
+    if (!action.empty()) {
+        return false;
+    }
+    if (group == "assign") {
+        return uses({"--id", "--subject", "--scope", "--class", "--kind", "--displaces",
+                     "--policy", "--note"});
+    }
+    if (group == "retire") {
+        return uses({"--id", "--reason"});
+    }
+    if (group == "query") {
+        return uses({"--subject", "--scope", "--json", "--strict", "--as-of-epoch", "--steps"});
+    }
+    if (group == "audit") {
+        return uses({"--limit"});
+    }
+    if (group == "fence") {
+        return uses({"--publisher", "--boot", "--reason"});
+    }
+    if (group == "advance-epoch") {
+        return uses({"--reason"});
+    }
+    if (group == "init" || group == "verify" || group == "checkpoint" || group == "stats" ||
+        group == "version") {
+        return uses({});
+    }
+    return false;
+}
+
+/// Refuses a command line before anything is opened, so that a mistake never leaves a trace
+/// in the state directory.
+bool check_command(const Options& options, const std::string& group, const std::string& action,
+                   std::string& problem) {
+    std::vector<std::string_view> allowed;
+    if (!options_of(group, action, allowed)) {
+        problem = "unknown command '" + group + (action.empty() ? "" : " " + action) + "'";
+        return false;
+    }
+    if (options.positional.size() > 2) {
+        problem = "unexpected word '" + options.positional[2] + "'";
+        return false;
+    }
+    for (const auto& flag : options.given) {
+        if (flag != "--state" && flag != "--shared" &&
+            std::find(allowed.begin(), allowed.end(), flag) == allowed.end()) {
+            problem = "option " + flag + " does not apply to '" + group +
+                      (action.empty() ? "" : " " + action) + "'";
+            return false;
+        }
+    }
+    if ((group == "assign" && options.classes.size() > 1) ||
+        (group == "scope" && options.parents.size() > 1)) {
+        problem = "'" + group + "' takes one " + (group == "assign" ? "--class" : "--parent");
+        return false;
+    }
+    struct Bound {
+        std::string_view flag;
+        const std::string& text;
+        std::uint64_t highest;
+    };
+    const Bound bounds[] = {
+        {"--precedence", options.precedence, pf::PrecedenceRank::kMaxRank},
+        {"--limit", options.limit, pf::compiled_limits_ceiling().max_audit_return},
+        {"--as-of-epoch", options.as_of_epoch, 18446744073709551615ull},
+        {"--steps", options.steps, 4294967295u},
+    };
+    for (const auto& bound : bounds) {
+        if (std::find(options.given.begin(), options.given.end(), bound.flag) ==
+            options.given.end()) {
+            continue;
+        }
+        const auto number = to_number(bound.text);
+        if (!number.has_value() || *number > bound.highest) {
+            problem = std::string(bound.flag) + " takes a number from 0 to " +
+                      std::to_string(bound.highest) + ", not '" + bound.text + "'";
+            return false;
+        }
+    }
     return true;
 }
 
@@ -289,26 +456,12 @@ void print_subject(const pf::SubjectDef& definition) {
     std::cout << "\n";
 }
 
-void print_assignment(const pf::PriorityAssignment& assignment) {
-    std::cout << assignment.id.str() << " subject=" << assignment.subject.str()
-              << " scope=" << assignment.scope.str() << " class=" << assignment.cls.str()
-              << " kind=" << pf::to_string(assignment.kind)
-              << " generation=" << assignment.generation.value
-              << " subject-generation=" << assignment.subject_generation.value
-              << " scope-generation=" << assignment.scope_generation.value
-              << " class-generation=" << assignment.class_generation.value
-              << " policy=" << (assignment.policy.has_value() ? assignment.policy->str() : "-")
-              << "\n";
+int usage_error(const std::string& what) {
+    std::cerr << "pfctl: " << what << "\n";
+    return 2;
 }
 
-}  // namespace
-
-int main(int argc, char** argv) {
-    Options options;
-    if (!parse(argc, argv, options)) {
-        usage();
-        return 2;
-    }
+int run(const Options& options) {
     if (options.positional.empty()) {
         usage();
         return 2;
@@ -317,26 +470,34 @@ int main(int argc, char** argv) {
     const std::string& group = options.positional[0];
     const std::string action = options.positional.size() > 1 ? options.positional[1] : std::string();
 
+    std::string problem;
+    if (!check_command(options, group, action, problem)) {
+        return usage_error(problem);
+    }
     if (group == "version") {
         std::cout << "pfctl " << pf::version_string() << " (format "
                   << pf::format_version() << ")\n";
         return 0;
     }
-
-    const bool writes = !(group == "query" || group == "verify" || group == "audit" ||
-                          group == "stats" || (group == "class" && action == "list") ||
-                          (group == "scope" && action == "list") ||
-                          (group == "policy" && action == "list") ||
-                          (group == "subject" && action == "list"));
-
+    const bool reads = group == "query" || group == "verify" || group == "audit" ||
+                       group == "stats" || action == "list";
+    if (options.shared && !reads) {
+        return usage_error("--shared is only for commands that read; '" + group +
+                           "' would write into the store of a live node");
+    }
+    // The texts are checked against the bounds every store of this build has, before the
+    // directory is touched.
+    const pf::Limits limits{};
     pf::FabricRuntime runtime;
     pf::Session session;
-    if (!open_runtime(options, true, runtime, session)) {
-        return fail("cannot open the fabric state at '" + options.state + "'");
-    }
-    (void)writes;
+    const auto open = [&](Access access) {
+        return open_runtime(options, access, runtime, session, problem);
+    };
 
     if (group == "init") {
+        if (!open(Access::Write)) {
+            return fail(problem);
+        }
         std::cout << "state=" << runtime.state_dir().string()
                   << " epoch=" << runtime.epoch().value
                   << " generation=" << runtime.state_generation().value
@@ -346,13 +507,13 @@ int main(int argc, char** argv) {
 
     if (group == "class") {
         if (action == "list") {
+            if (!open(Access::Read)) {
+                return fail(problem);
+            }
             for (const auto& definition : runtime.list_classes()) {
                 print_class(definition);
             }
             return 0;
-        }
-        if (action != "define") {
-            return fail("unknown class subcommand '" + action + "'");
         }
         auto precedence = to_number(options.precedence);
         if (!precedence.has_value()) {
@@ -360,7 +521,7 @@ int main(int argc, char** argv) {
                         std::to_string(pf::PrecedenceRank::kMaxRank) + "]");
         }
         pf::PriorityClassDef definition;
-        auto id = pf::PriorityClassId::parse(options.id, runtime.limits());
+        auto id = pf::PriorityClassId::parse(options.id, limits);
         if (!id.ok()) {
             return fail(id.status().to_string());
         }
@@ -370,7 +531,7 @@ int main(int argc, char** argv) {
             return fail("unknown class kind '" + options.kind + "'");
         }
         for (const auto& parent : options.inherits) {
-            auto parsed = pf::PriorityClassId::parse(parent, runtime.limits());
+            auto parsed = pf::PriorityClassId::parse(parent, limits);
             if (!parsed.ok()) {
                 return fail(parsed.status().to_string());
             }
@@ -378,6 +539,9 @@ int main(int argc, char** argv) {
         }
         definition.description = options.description;
         definition.privileged = options.privileged;
+        if (!open(Access::Write)) {
+            return fail(problem);
+        }
         auto result = runtime.define_class(session, definition);
         if (!result.ok()) {
             return fail(result.status().to_string());
@@ -389,22 +553,22 @@ int main(int argc, char** argv) {
 
     if (group == "scope") {
         if (action == "list") {
+            if (!open(Access::Read)) {
+                return fail(problem);
+            }
             for (const auto& definition : runtime.list_scopes()) {
                 print_scope(definition);
             }
             return 0;
         }
-        if (action != "define") {
-            return fail("unknown scope subcommand '" + action + "'");
-        }
         pf::PolicyScopeDef definition;
-        auto id = pf::PolicyScopeId::parse(options.id, runtime.limits());
+        auto id = pf::PolicyScopeId::parse(options.id, limits);
         if (!id.ok()) {
             return fail(id.status().to_string());
         }
         definition.id = id.value();
-        if (!options.parent.empty()) {
-            auto parsed = pf::PolicyScopeId::parse(options.parent, runtime.limits());
+        if (!options.parents.empty()) {
+            auto parsed = pf::PolicyScopeId::parse(options.parents.front(), limits);
             if (!parsed.ok()) {
                 return fail(parsed.status().to_string());
             }
@@ -415,7 +579,7 @@ int main(int argc, char** argv) {
             return fail("unknown conflict mode '" + options.conflict + "'");
         }
         if (!options.unknown_default.empty()) {
-            auto parsed = pf::PriorityClassId::parse(options.unknown_default, runtime.limits());
+            auto parsed = pf::PriorityClassId::parse(options.unknown_default, limits);
             if (!parsed.ok()) {
                 return fail(parsed.status().to_string());
             }
@@ -423,6 +587,9 @@ int main(int argc, char** argv) {
         }
         definition.allow_override = !options.no_override;
         definition.description = options.description;
+        if (!open(Access::Write)) {
+            return fail(problem);
+        }
         auto result = runtime.define_scope(session, definition);
         if (!result.ok()) {
             return fail(result.status().to_string());
@@ -434,27 +601,27 @@ int main(int argc, char** argv) {
 
     if (group == "policy") {
         if (action == "list") {
+            if (!open(Access::Read)) {
+                return fail(problem);
+            }
             for (const auto& definition : runtime.list_policies()) {
                 print_policy(definition);
             }
             return 0;
         }
-        if (action != "define") {
-            return fail("unknown policy subcommand '" + action + "'");
-        }
         pf::PolicyDef definition;
-        auto id = pf::PolicyId::parse(options.id, runtime.limits());
+        auto id = pf::PolicyId::parse(options.id, limits);
         if (!id.ok()) {
             return fail(id.status().to_string());
         }
         definition.id = id.value();
-        auto scope = pf::PolicyScopeId::parse(options.scope, runtime.limits());
+        auto scope = pf::PolicyScopeId::parse(options.scope, limits);
         if (!scope.ok()) {
             return fail(scope.status().to_string());
         }
         definition.scope = scope.value();
         for (const auto& cls : options.classes) {
-            auto parsed = pf::PriorityClassId::parse(cls, runtime.limits());
+            auto parsed = pf::PriorityClassId::parse(cls, limits);
             if (!parsed.ok()) {
                 return fail(parsed.status().to_string());
             }
@@ -468,7 +635,7 @@ int main(int argc, char** argv) {
             definition.conflict_resolution = mode;
         }
         if (!options.unknown_default.empty()) {
-            auto parsed = pf::PriorityClassId::parse(options.unknown_default, runtime.limits());
+            auto parsed = pf::PriorityClassId::parse(options.unknown_default, limits);
             if (!parsed.ok()) {
                 return fail(parsed.status().to_string());
             }
@@ -476,6 +643,9 @@ int main(int argc, char** argv) {
         }
         definition.require_policy_for_assignment = !options.allow_unattributed;
         definition.description = options.description;
+        if (!open(Access::Write)) {
+            return fail(problem);
+        }
         auto result = runtime.define_policy(session, definition);
         if (!result.ok()) {
             return fail(result.status().to_string());
@@ -487,35 +657,38 @@ int main(int argc, char** argv) {
 
     if (group == "subject") {
         if (action == "list") {
+            if (!open(Access::Read)) {
+                return fail(problem);
+            }
             for (const auto& definition : runtime.list_subjects()) {
                 print_subject(definition);
             }
             return 0;
         }
-        if (action != "define") {
-            return fail("unknown subject subcommand '" + action + "'");
-        }
         pf::SubjectDef definition;
-        auto id = pf::SubjectId::parse(options.id, runtime.limits());
+        auto id = pf::SubjectId::parse(options.id, limits);
         if (!id.ok()) {
             return fail(id.status().to_string());
         }
         definition.id = id.value();
-        if (!options.parent.empty()) {
-            auto parsed = pf::SubjectId::parse(options.parent, runtime.limits());
+        for (const auto& parent : options.parents) {
+            auto parsed = pf::SubjectId::parse(parent, limits);
             if (!parsed.ok()) {
                 return fail(parsed.status().to_string());
             }
             definition.inherits_from.push_back(parsed.value());
         }
         for (const auto& parent : options.inherits) {
-            auto parsed = pf::SubjectId::parse(parent, runtime.limits());
+            auto parsed = pf::SubjectId::parse(parent, limits);
             if (!parsed.ok()) {
                 return fail(parsed.status().to_string());
             }
             definition.inherits_from.push_back(parsed.value());
         }
         definition.description = options.description;
+        if (!open(Access::Write)) {
+            return fail(problem);
+        }
         auto result = runtime.define_subject(session, definition);
         if (!result.ok()) {
             return fail(result.status().to_string());
@@ -527,22 +700,22 @@ int main(int argc, char** argv) {
 
     if (group == "assign") {
         pf::PriorityAssignment assignment;
-        auto id = pf::PriorityAssignmentId::parse(options.id, runtime.limits());
+        auto id = pf::PriorityAssignmentId::parse(options.id, limits);
         if (!id.ok()) {
             return fail(id.status().to_string());
         }
         assignment.id = id.value();
-        auto subject = pf::SubjectId::parse(options.subject, runtime.limits());
+        auto subject = pf::SubjectId::parse(options.subject, limits);
         if (!subject.ok()) {
             return fail(subject.status().to_string());
         }
         assignment.subject = subject.value();
-        auto scope = pf::PolicyScopeId::parse(options.scope, runtime.limits());
+        auto scope = pf::PolicyScopeId::parse(options.scope, limits);
         if (!scope.ok()) {
             return fail(scope.status().to_string());
         }
         assignment.scope = scope.value();
-        auto cls = pf::PriorityClassId::parse(options.cls, runtime.limits());
+        auto cls = pf::PriorityClassId::parse(options.cls, limits);
         if (!cls.ok()) {
             return fail(cls.status().to_string());
         }
@@ -551,20 +724,23 @@ int main(int argc, char** argv) {
             return fail("unknown assignment kind '" + options.kind + "'");
         }
         if (!options.displaces.empty()) {
-            auto parsed = pf::PriorityClassId::parse(options.displaces, runtime.limits());
+            auto parsed = pf::PriorityClassId::parse(options.displaces, limits);
             if (!parsed.ok()) {
                 return fail(parsed.status().to_string());
             }
             assignment.displaces = parsed.value();
         }
         if (!options.policy.empty()) {
-            auto parsed = pf::PolicyId::parse(options.policy, runtime.limits());
+            auto parsed = pf::PolicyId::parse(options.policy, limits);
             if (!parsed.ok()) {
                 return fail(parsed.status().to_string());
             }
             assignment.policy = parsed.value();
         }
         assignment.note = options.note;
+        if (!open(Access::Write)) {
+            return fail(problem);
+        }
         auto result = runtime.assign(session, assignment);
         if (!result.ok()) {
             return fail(result.status().to_string());
@@ -576,9 +752,12 @@ int main(int argc, char** argv) {
     }
 
     if (group == "retire") {
-        auto id = pf::PriorityAssignmentId::parse(options.id, runtime.limits());
+        auto id = pf::PriorityAssignmentId::parse(options.id, limits);
         if (!id.ok()) {
             return fail(id.status().to_string());
+        }
+        if (!open(Access::Write)) {
+            return fail(problem);
         }
         auto result = runtime.retire_assignment(session, id.value(), options.reason);
         if (!result.ok()) {
@@ -591,12 +770,12 @@ int main(int argc, char** argv) {
 
     if (group == "query") {
         pf::PriorityQuery query;
-        auto subject = pf::SubjectId::parse(options.subject, runtime.limits());
+        auto subject = pf::SubjectId::parse(options.subject, limits);
         if (!subject.ok()) {
             return fail(subject.status().to_string());
         }
         query.subject = subject.value();
-        auto scope = pf::PolicyScopeId::parse(options.scope, runtime.limits());
+        auto scope = pf::PolicyScopeId::parse(options.scope, limits);
         if (!scope.ok()) {
             return fail(scope.status().to_string());
         }
@@ -608,6 +787,9 @@ int main(int argc, char** argv) {
         if (auto number = to_number(options.steps); number.has_value()) {
             query.max_explanation_steps = static_cast<std::uint32_t>(*number);
         }
+        if (!open(Access::Query)) {
+            return fail(problem);
+        }
         const pf::PriorityDecision decision = runtime.evaluate(query);
         if (options.json) {
             std::cout << decision.to_json() << "\n";
@@ -618,6 +800,9 @@ int main(int argc, char** argv) {
     }
 
     if (group == "verify") {
+        if (!open(Access::Read)) {
+            return fail(problem);
+        }
         const pf::IntegrityReport report = runtime.integrity_report();
         std::cout << "ok=" << (report.ok ? "true" : "false")
                   << " health=" << pf::to_string(report.health)
@@ -636,6 +821,9 @@ int main(int argc, char** argv) {
     }
 
     if (group == "checkpoint") {
+        if (!open(Access::Write)) {
+            return fail(problem);
+        }
         auto result = runtime.checkpoint();
         if (!result.ok()) {
             return fail(result.status().to_string());
@@ -649,6 +837,9 @@ int main(int argc, char** argv) {
         std::uint32_t limit = 50;
         if (auto number = to_number(options.limit); number.has_value()) {
             limit = static_cast<std::uint32_t>(*number);
+        }
+        if (!open(Access::Read)) {
+            return fail(problem);
         }
         for (const auto& entry : runtime.audit(limit)) {
             std::cout << entry.sequence << " " << entry.op << " "
@@ -666,6 +857,9 @@ int main(int argc, char** argv) {
     }
 
     if (group == "stats") {
+        if (!open(Access::Read)) {
+            return fail(problem);
+        }
         const pf::StateStats state = runtime.state_stats();
         const pf::FabricStats stats = runtime.stats();
         std::cout << "classes=" << state.classes << " scopes=" << state.scopes
@@ -699,13 +893,16 @@ int main(int argc, char** argv) {
     }
 
     if (group == "fence") {
-        auto publisher = pf::PublisherId::parse(options.publisher, runtime.limits());
+        auto publisher = pf::PublisherId::parse(options.publisher, limits);
         if (!publisher.ok()) {
             return fail(publisher.status().to_string());
         }
         auto boot = pf::BootId::parse_hex(options.boot);
         if (!boot.ok()) {
             return fail(boot.status().to_string());
+        }
+        if (!open(Access::Write)) {
+            return fail(problem);
         }
         auto result = runtime.fence(session, publisher.value(), boot.value(), options.reason);
         if (!result.ok()) {
@@ -717,6 +914,9 @@ int main(int argc, char** argv) {
     }
 
     if (group == "advance-epoch") {
+        if (!open(Access::Write)) {
+            return fail(problem);
+        }
         auto result = runtime.advance_epoch(session, options.reason);
         if (!result.ok()) {
             return fail(result.status().to_string());
@@ -726,4 +926,21 @@ int main(int argc, char** argv) {
     }
 
     return fail("unknown command '" + group + "'");
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    Options options;
+    if (!parse(argc, argv, options)) {
+        usage();
+        return 2;
+    }
+    const int code = run(options);
+    std::cout.flush();
+    if (!std::cout) {
+        std::cerr << "pfctl: the output could not be written\n";
+        return code == 0 ? 1 : code;
+    }
+    return code;
 }

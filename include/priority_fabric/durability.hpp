@@ -83,7 +83,8 @@ struct PF_API JournalScanResult {
     /// A non-zero value on the *last* segment is an unfinished attempt (a crash during
     /// append); on any earlier segment it is corruption.
     std::uint64_t trailing_bytes = 0;
-    /// Records whose framing checksum or authentication tag failed.
+    /// Damaged records: the header is not one this build wrote, its length does not fit the
+    /// segment, or the framing checksum or authentication tag failed.
     std::uint64_t integrity_failures = 0;
     /// Records read successfully.
     std::uint64_t records_read = 0;

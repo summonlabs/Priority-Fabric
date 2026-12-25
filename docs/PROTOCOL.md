@@ -21,6 +21,9 @@ The decoder refuses a wrong magic, a wrong format version, non-zero flags, a len
 payload. A connection that sends any of those is answered with an `Error` frame and then closed:
 a peer that cannot frame correctly gets no further service.
 
+Clients count their requests from 1. An `Error` frame with request id 0 speaks about the connection
+itself, for example when the node could not read the id of the request.
+
 ## Operations
 
 | Op | Value | Request payload | Reply payload |

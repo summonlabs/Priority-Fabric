@@ -25,6 +25,10 @@ option(PRIORITY_FABRIC_INSTALL "Generate install and package rules" ON)
 
 if(PRIORITY_FABRIC_BUILD_SHARED)
     set(BUILD_SHARED_LIBS ON)
+    # Windows finds the shared library beside the program that uses it.
+    if(WIN32 AND NOT CMAKE_RUNTIME_OUTPUT_DIRECTORY)
+        set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/bin")
+    endif()
 else()
     set(BUILD_SHARED_LIBS OFF)
 endif()
@@ -67,7 +71,10 @@ function(priority_fabric_apply_warnings target)
         target_compile_options(${target} PRIVATE
             -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wcast-qual
             -Wdouble-promotion -Wformat=2 -Wnull-dereference -Wnon-virtual-dtor -Wold-style-cast
-            -Woverloaded-virtual -Wuseless-cast -Wzero-as-null-pointer-constant)
+            -Woverloaded-virtual -Wzero-as-null-pointer-constant)
+        if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+            target_compile_options(${target} PRIVATE -Wuseless-cast)  # unknown to Clang
+        endif()
         if(PRIORITY_FABRIC_WARNINGS_AS_ERRORS)
             target_compile_options(${target} PRIVATE -Werror)
         endif()
@@ -148,7 +155,7 @@ if(BUILD_SHARED_LIBS)
 endif()
 target_compile_definitions(priorityfabric PRIVATE PRIORITY_FABRIC_BUILDING)
 
-if(MSVC)
+if(WIN32)
     # bcrypt: the operating system entropy source. ws2_32: the Winsock transport. Both are
     # part of the platform, and both are needed by a consumer that links the static archive.
     target_link_libraries(priorityfabric PUBLIC bcrypt ws2_32)
@@ -159,6 +166,7 @@ set_target_properties(priorityfabric PROPERTIES
     SOVERSION ${PROJECT_VERSION_MAJOR}
     OUTPUT_NAME "priorityfabric"
     POSITION_INDEPENDENT_CODE ON
+    WINDOWS_EXPORT_ALL_SYMBOLS ON
     CXX_VISIBILITY_PRESET hidden
     VISIBILITY_INLINES_HIDDEN ON)
 

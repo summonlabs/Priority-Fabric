@@ -6,8 +6,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
+#include <cstddef>
+#include <exception>
+#include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -20,6 +25,9 @@
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #else
 #include <unistd.h>
@@ -67,31 +75,31 @@ Result<SessionRequest> decode_session_request(const std::string& payload, const 
     return request;
 }
 
-std::string encode_session_request(const Session& session, std::string_view inner) {
-    Encoder encoder;
-    const std::string session_blob = encode_session(WireSession::from_session(session));
-    encoder.str(session_blob);
-    encoder.raw(inner.data(), inner.size());
-    return encoder.take();
-}
-
 }  // namespace
 
+/// The node's working parts. Threads hold this object and never the FabricNode around it,
+/// which may be moved while they run.
 struct FabricNode::Impl {
     Options options;
     std::unique_ptr<FabricRuntime> runtime;
     net::Listener listener;
     PublisherId node_id;
     BootId node_boot;
+    std::uint32_t max_connections = 0;
 
     std::atomic<bool> stopping{false};
     std::atomic<bool> listening{false};
     std::atomic<std::uint64_t> connections_accepted{0};
     std::atomic<std::uint32_t> active_connections{0};
+    /// Connections above the ceiling that are still to be told so.
+    std::atomic<std::uint32_t> waiting_refusals{0};
 
-    /// Guards the worker and socket bookkeeping only. It is never held while joining a
-    /// worker: stop() takes what it needs, releases the lock and joins outside it.
+    /// Guards the worker bookkeeping only. It is never held while joining a thread: stop()
+    /// takes what it needs, releases the lock and joins outside it.
     mutable std::mutex bookkeeping;
+    /// Signals the end of the accept loop, which can run on a thread of the caller.
+    std::condition_variable accept_ended;
+    bool accepting = false;
     /// Serializes stop() so that a second caller waits for the first to finish draining
     /// instead of racing it into the runtime teardown.
     std::mutex stop_mutex;
@@ -102,10 +110,73 @@ struct FabricNode::Impl {
         std::shared_ptr<std::atomic<bool>> exited;
     };
     std::vector<Worker> workers;
-    std::vector<std::intptr_t> live_sockets;
     std::thread serve_thread;
     bool owns_serve_thread = false;
+
+    [[nodiscard]] VoidResult open(const Options& requested);
+    [[nodiscard]] VoidResult accept_loop();
+    /// Takes one of the places a served connection needs.
+    [[nodiscard]] bool admit() noexcept;
+    void run_connection(net::Socket socket, bool admitted);
+    /// Serves one connection until the peer leaves, the node stops, or a bound trips.
+    void serve_connection(net::Socket& socket, bool& admitted);
+    [[nodiscard]] VoidResult send_error(std::intptr_t socket_handle, std::uint64_t request_id,
+                                        StatusCode code, std::string_view message) const;
+    [[nodiscard]] Result<std::string> dispatch(const FrameHeader& frame, const std::string& payload,
+                                               std::vector<Session>& publishers);
+    void stop();
 };
+
+namespace {
+
+/// How long a client above the ceiling may take to say hello before it is refused anyway.
+constexpr std::uint32_t kRefusalWaitMs = 5000;
+constexpr std::uint32_t kRefusalSliceMs = 100;
+constexpr std::uint32_t kMaxWaitingRefusals = 32;
+
+/// Remembers which publishers spoke on a connection, the newest session of each.
+void remember(std::vector<Session>& publishers, const Session& session) {
+    for (auto& known : publishers) {
+        if (known.publisher == session.publisher && known.boot == session.boot) {
+            known = session;
+            return;
+        }
+    }
+    publishers.push_back(session);
+}
+
+/// Operations whose request is the session block and nothing else.
+bool carries_no_payload(Op op) noexcept {
+    return op == Op::Stats || op == Op::Checkpoint || op == Op::Audit || op == Op::Integrity ||
+           op == Op::Ping || op == Op::Shutdown;
+}
+
+bool is_request(Op op) noexcept {
+    switch (op) {
+        case Op::Hello:
+        case Op::DefineClass:
+        case Op::DefineScope:
+        case Op::DefinePolicy:
+        case Op::DefineSubject:
+        case Op::Assign:
+        case Op::Retire:
+        case Op::Query:
+        case Op::AdvanceEpoch:
+        case Op::Fence:
+        case Op::Stats:
+        case Op::Checkpoint:
+        case Op::Audit:
+        case Op::Integrity:
+        case Op::Ping:
+        case Op::Shutdown: return true;
+        case Op::HelloAck:
+        case Op::Response:
+        case Op::Error: break;
+    }
+    return false;
+}
+
+}  // namespace
 
 FabricNode::FabricNode() : impl_(std::make_unique<Impl>()) {}
 
@@ -116,62 +187,105 @@ FabricNode::~FabricNode() {
 }
 
 FabricNode::FabricNode(FabricNode&&) noexcept = default;
-FabricNode& FabricNode::operator=(FabricNode&&) noexcept = default;
+
+FabricNode& FabricNode::operator=(FabricNode&& other) noexcept {
+    if (this != &other) {
+        stop();
+        impl_ = std::move(other.impl_);
+    }
+    return *this;
+}
 
 VoidResult FabricNode::listen(const Options& options) {
     if (!impl_) {
         return make_error(StatusCode::NotReady, "the node was never constructed");
     }
     Impl& impl = *impl_;
-    impl.options = options;
+    std::lock_guard<std::mutex> stop_guard(impl.stop_mutex);
+    if (impl.listening) {
+        return make_error(StatusCode::AlreadyExists, "the node is already listening");
+    }
+    auto opened = impl.open(options);
+    if (!opened.ok()) {
+        impl.listener.close();
+        impl.runtime.reset();
+        return opened;
+    }
+    impl.connections_accepted = 0;
+    impl.stopping = false;
+    impl.listening = true;
+    return VoidResult{};
+}
+
+VoidResult FabricNode::Impl::open(const Options& requested) {
+    options = requested;
+    max_connections = std::min(requested.max_connections, requested.limits.max_connections);
+    if (max_connections == 0) {
+        return make_error(StatusCode::InvalidArgument,
+                          "a node that may serve no connection at all is of no use");
+    }
 
     auto boot = BootId::generate();
     if (!boot.ok()) {
         return boot.status();
     }
-    impl.node_boot = boot.value();
+    node_boot = boot.value();
 
-    const std::uint64_t tag = fnv1a64(options.state_dir.string());
+    // Not string(): it throws for a path the code page of the system cannot express.
+    const auto state_text = requested.state_dir.u8string();
+    const std::uint64_t tag =
+        fnv1a64(std::string(state_text.begin(), state_text.end()));
     const std::string node_id_text = "pf.node." + std::to_string(tag);
-    auto node_id = PublisherId::parse(node_id_text, options.limits);
-    if (!node_id.ok()) {
-        return node_id.status();
+    auto parsed_id = PublisherId::parse(node_id_text, requested.limits);
+    if (!parsed_id.ok()) {
+        return parsed_id.status();
     }
-    impl.node_id = node_id.value();
+    node_id = parsed_id.value();
 
-    auto listener = net::listen_on(options.bind_address, options.port,
-                                   options.max_connections == 0 ? 8 : options.max_connections,
-                                   options.allow_non_loopback);
-    if (!listener.ok()) {
-        return listener.status();
+    auto bound = net::listen_on(requested.bind_address, requested.port, max_connections,
+                                requested.allow_non_loopback);
+    if (!bound.ok()) {
+        return bound.status();
     }
-    impl.listener = std::move(listener.value());
+    listener = std::move(bound.value());
 
     FabricRuntime::Options runtime_options;
-    runtime_options.state_dir = options.state_dir;
-    runtime_options.limits = options.limits;
-    runtime_options.create_if_missing = options.create_if_missing;
-    runtime_options.fsync_records = options.fsync_records;
-    runtime_options.instance_boot_id = impl.node_boot;
+    runtime_options.state_dir = requested.state_dir;
+    runtime_options.limits = requested.limits;
+    runtime_options.create_if_missing = requested.create_if_missing;
+    runtime_options.fsync_records = requested.fsync_records;
+    runtime_options.instance_boot_id = node_boot;
     // A node is the authority for its state directory: taking it over is a new incarnation, so
     // the epoch moves and everything from before the restart stops being usable.
-    runtime_options.advance_epoch_on_open = options.advance_epoch_on_open;
-    auto runtime = FabricRuntime::open(runtime_options);
-    if (!runtime.ok()) {
-        impl.listener.close();
-        return runtime.status();
+    runtime_options.advance_epoch_on_open = requested.advance_epoch_on_open;
+    auto opened = FabricRuntime::open(runtime_options);
+    if (!opened.ok()) {
+        return opened.status();
     }
-    impl.runtime = std::make_unique<FabricRuntime>(std::move(runtime.value()));
-    impl.listening = true;
+    runtime = std::make_unique<FabricRuntime>(std::move(opened.value()));
 
-    if (!options.ready_file.empty()) {
+    if (requested.allow_non_loopback) {
+        // Durable before the first connection is served. The incarnation is the same at every
+        // start, so that restarts do not use up the incarnations a publisher may have.
+        auto recorded = runtime->grant_authority(
+            node_id, BootId::from_seed("pf.node/non-loopback-override/" + node_id.str()),
+            "non-loopback override in force, listening on " + listener.address() + ":" +
+                std::to_string(listener.port()));
+        if (!recorded.ok()) {
+            return make_error(recorded.status().code(),
+                              "the non-loopback override cannot be recorded in the audit log: " +
+                                  recorded.status().message());
+        }
+    }
+
+    if (!requested.ready_file.empty()) {
         std::string contents;
-        contents.append("port=").append(std::to_string(impl.listener.port())).append("\n");
-        contents.append("address=").append(impl.listener.address()).append("\n");
-        contents.append("node_id=").append(impl.node_id.str()).append("\n");
-        contents.append("node_boot=").append(impl.node_boot.hex()).append("\n");
+        contents.append("port=").append(std::to_string(listener.port())).append("\n");
+        contents.append("address=").append(listener.address()).append("\n");
+        contents.append("node_id=").append(node_id.str()).append("\n");
+        contents.append("node_boot=").append(node_boot.hex()).append("\n");
         contents.append("pid=").append(std::to_string(current_process_id())).append("\n");
-        auto written = fsutil::write_atomic(options.ready_file, contents, true);
+        auto written = fsutil::write_atomic(requested.ready_file, contents, true);
         if (!written.ok()) {
             return written.status();
         }
@@ -180,106 +294,143 @@ VoidResult FabricNode::listen(const Options& options) {
 }
 
 VoidResult FabricNode::serve() {
-    if (!impl_ || !impl_->listening) {
-        return make_error(StatusCode::NotReady, "the node is not listening");
+    if (!impl_) {
+        return make_error(StatusCode::NotReady, "the node was never constructed");
     }
-    Impl& impl = *impl_;
-
-    while (!impl.stopping.load()) {
-        auto accepted = impl.listener.accept_one();
-        if (!accepted.ok()) {
-            if (impl.stopping.load()) {
-                break;
-            }
-            return make_error(StatusCode::TransportError,
-                              "the accept loop stopped: " + accepted.status().message());
-        }
-        if (impl.active_connections.load() >= impl.options.max_connections) {
-            // Refuse politely over the wire rather than silently dropping the connection.
-            net::Socket refused = std::move(accepted.value());
-            const std::string payload =
-                encode_error_reply(StatusCode::LimitExceeded,
-                                   "the node is already serving its maximum of " +
-                                       std::to_string(impl.options.max_connections) +
-                                       " connections");
-            const std::string frame =
-                encode_frame(FrameHeader{PRIORITY_FABRIC_FORMAT_VERSION, Op::Error, 0, 0,
-                                         static_cast<std::uint32_t>(payload.size())},
-                             payload);
-            (void)net::send_all(refused.handle(), frame.data(), frame.size());
-            continue;
-        }
-
-        {
-            std::vector<std::thread> finished;
-            {
-                std::lock_guard<std::mutex> guard(impl.bookkeeping);
-                for (auto it = impl.workers.begin(); it != impl.workers.end();) {
-                    if (it->exited->load()) {
-                        finished.push_back(std::move(it->thread));
-                        it = impl.workers.erase(it);
-                    } else {
-                        ++it;
-                    }
-                }
-            }
-            // Joined outside the bookkeeping lock, like stop() does; these threads have
-            // already finished their work.
-            for (auto& thread : finished) {
-                thread.join();
-            }
-        }
-
-        ++impl.connections_accepted;
-        ++impl.active_connections;
-        net::Socket socket = std::move(accepted.value());
-        const std::intptr_t handle = socket.handle();
-        auto exited = std::make_shared<std::atomic<bool>>(false);
-
-        std::thread worker([this, socket = std::move(socket), handle, exited]() mutable {
-            const std::intptr_t owned = socket.release();
-            handle_connection(owned);
-            Impl& state = *impl_;
-            {
-                std::lock_guard<std::mutex> guard(state.bookkeeping);
-                const auto position =
-                    std::find(state.live_sockets.begin(), state.live_sockets.end(), handle);
-                if (position != state.live_sockets.end()) {
-                    state.live_sockets.erase(position);
-                }
-            }
-            --state.active_connections;
-            exited->store(true);
-        });
-
-        {
-            std::lock_guard<std::mutex> guard(impl.bookkeeping);
-            impl.live_sockets.push_back(handle);
-            impl.workers.push_back(Impl::Worker{std::move(worker), exited});
-        }
-    }
-    return VoidResult{};
+    return impl_->accept_loop();
 }
 
-void FabricNode::handle_connection(std::intptr_t socket_handle) {
-    net::Socket socket(socket_handle);
-    Impl& impl = *impl_;
-    if (impl.options.idle_timeout_ms > 0) {
-        (void)net::set_io_deadline(socket.handle(), impl.options.idle_timeout_ms);
+bool FabricNode::Impl::admit() noexcept {
+    std::uint32_t current = active_connections.load();
+    while (current < max_connections) {
+        if (active_connections.compare_exchange_weak(current, current + 1)) {
+            ++connections_accepted;
+            return true;
+        }
+    }
+    return false;
+}
+
+VoidResult FabricNode::Impl::accept_loop() {
+    {
+        std::lock_guard<std::mutex> guard(bookkeeping);
+        if (!listening) {
+            return make_error(StatusCode::NotReady, "the node is not listening");
+        }
+        if (accepting) {
+            return make_error(StatusCode::AlreadyExists, "the node is already serving");
+        }
+        accepting = true;
+    }
+
+    VoidResult outcome;
+    while (!stopping.load()) {
+        auto accepted = listener.accept_one(stopping);
+        if (!accepted.ok()) {
+            if (!stopping.load()) {
+                outcome = make_error(StatusCode::TransportError, "the accept loop stopped: " +
+                                                                     accepted.status().message());
+            }
+            break;
+        }
+        net::Socket socket = std::move(accepted.value());
+
+        std::vector<std::thread> finished;
+        {
+            std::lock_guard<std::mutex> guard(bookkeeping);
+            for (auto it = workers.begin(); it != workers.end();) {
+                if (it->exited->load()) {
+                    finished.push_back(std::move(it->thread));
+                    it = workers.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        // Joined outside the bookkeeping lock, like stop() does; these threads have already
+        // finished their work.
+        for (auto& thread : finished) {
+            thread.join();
+        }
+
+        const bool admitted = admit();
+        if (!admitted && waiting_refusals.load() >= kMaxWaitingRefusals) {
+            // Too many to wait for: the reason goes out at once, for whoever still reads it.
+            (void)send_error(socket.handle(), 0, StatusCode::LimitExceeded,
+                             "the node is already serving its maximum of " +
+                                 std::to_string(max_connections) + " connections");
+            continue;
+        }
+        if (!admitted) {
+            ++waiting_refusals;
+        }
+        try {
+            auto exited = std::make_shared<std::atomic<bool>>(false);
+            auto owned = std::make_shared<net::Socket>(std::move(socket));
+            std::lock_guard<std::mutex> guard(bookkeeping);
+            workers.reserve(workers.size() + 1);
+            std::thread worker([this, owned, admitted, exited]() {
+                run_connection(std::move(*owned), admitted);
+                exited->store(true);
+            });
+            workers.push_back(Worker{std::move(worker), exited});
+        } catch (const std::exception&) {
+            // No memory or no thread for this one: the connection ends, the node goes on.
+            --(admitted ? active_connections : waiting_refusals);
+        }
+    }
+
+    listener.close();
+    {
+        std::lock_guard<std::mutex> guard(bookkeeping);
+        accepting = false;
+        // Under the lock: once it is released, stop() may let this object go.
+        accept_ended.notify_all();
+    }
+    return outcome;
+}
+
+void FabricNode::Impl::run_connection(net::Socket socket, bool admitted) {
+    const bool waited = !admitted;
+    try {
+        serve_connection(socket, admitted);
+    } catch (const std::exception&) {
+        // One connection never ends the node.
+        (void)0;
+    }
+    // The place is free before the peer can notice the end, so that it may come back at once.
+    if (admitted) {
+        --active_connections;
+    }
+    net::close_politely(socket, stopping);
+    if (waited) {
+        --waiting_refusals;
+    }
+}
+
+void FabricNode::Impl::serve_connection(net::Socket& socket, bool& admitted) {
+    const net::Wait wait{options.idle_timeout_ms, &stopping};
+
+    // Above the ceiling: the client hears why once it has said something, because only then is
+    // it listening. A place that becomes free in the meantime is taken.
+    for (std::uint32_t waited = 0; !admitted && waited < kRefusalWaitMs;
+         waited += kRefusalSliceMs) {
+        const bool spoke =
+            net::wait_readable(socket.handle(), net::Wait{kRefusalSliceMs, &stopping}).ok();
+        admitted = admit();
+        if (spoke || stopping.load()) {
+            break;
+        }
     }
 
     std::uint64_t served = 0;
-    Session last_session;
-    while (!impl.stopping.load()) {
-        if (++served > impl.options.limits.max_requests_per_connection) {
-            break;
-        }
+    std::vector<Session> publishers;
+    while (!stopping.load()) {
         std::string header_bytes(FrameHeader::kHeaderBytes, '\0');
+        std::size_t received = 0;
         auto header_status =
-            net::recv_exact(socket.handle(), header_bytes.data(), header_bytes.size());
-        if (!header_status.ok()) {
-            break;
-        }
+            net::recv_exact(socket.handle(), header_bytes.data(), header_bytes.size(),
+                            admitted ? wait : net::Wait{kRefusalSliceMs, &stopping}, received);
         const auto* header = reinterpret_cast<const std::uint8_t*>(header_bytes.data());
         auto read_le = [](const std::uint8_t* data, std::size_t width) {
             std::uint64_t value = 0;
@@ -288,11 +439,28 @@ void FabricNode::handle_connection(std::intptr_t socket_handle) {
             }
             return value;
         };
+        if (!admitted) {
+            const bool complete =
+                header_status.ok() && read_le(header, 4) == FrameHeader::kMagic;
+            (void)send_error(socket.handle(), complete ? read_le(header + 12, 8) : 0,
+                             StatusCode::LimitExceeded,
+                             "the node is already serving its maximum of " +
+                                 std::to_string(max_connections) + " connections");
+            break;
+        }
+        if (!header_status.ok()) {
+            if (received > 0 && !stopping.load()) {
+                (void)send_error(socket.handle(), 0, StatusCode::Truncated,
+                                 "the connection ended inside a frame header");
+            }
+            break;
+        }
         if (read_le(header, 4) != FrameHeader::kMagic) {
             (void)send_error(socket.handle(), 0, StatusCode::ProtocolError,
                              "the frame does not start with the fabric magic value");
             break;
         }
+
         FrameHeader frame;
         frame.format = static_cast<std::uint16_t>(read_le(header + 4, 2));
         frame.op = static_cast<Op>(read_le(header + 6, 2));
@@ -300,7 +468,7 @@ void FabricNode::handle_connection(std::intptr_t socket_handle) {
         frame.request_id = read_le(header + 12, 8);
         frame.payload_length = static_cast<std::uint32_t>(read_le(header + 20, 4));
 
-        auto header_ok = validate_frame_header(frame, impl.options.limits);
+        auto header_ok = validate_frame_header(frame, options.limits);
         if (!header_ok.ok()) {
             (void)send_error(socket.handle(), frame.request_id, header_ok.status().code(),
                              header_ok.status().message());
@@ -310,10 +478,16 @@ void FabricNode::handle_connection(std::intptr_t socket_handle) {
         std::string body(static_cast<std::size_t>(frame.payload_length) +
                              FrameHeader::kTrailerBytes,
                          '\0');
-        auto body_status = net::recv_exact(socket.handle(), body.data(), body.size());
+        auto body_status =
+            net::recv_exact(socket.handle(), body.data(), body.size(), wait, received);
         if (!body_status.ok()) {
+            if (!stopping.load()) {
+                (void)send_error(socket.handle(), frame.request_id, StatusCode::Truncated,
+                                 "the connection ended inside a frame");
+            }
             break;
         }
+
         std::string frame_buffer = header_bytes + body;
         auto checksum = verify_frame_checksum(frame_buffer, frame);
         if (!checksum.ok()) {
@@ -321,19 +495,27 @@ void FabricNode::handle_connection(std::intptr_t socket_handle) {
                              checksum.status().message());
             break;
         }
+        if (++served > options.limits.max_requests_per_connection) {
+            (void)send_error(socket.handle(), frame.request_id, StatusCode::LimitExceeded,
+                             "this connection has sent its maximum of " +
+                                 std::to_string(options.limits.max_requests_per_connection) +
+                                 " requests");
+            break;
+        }
         const std::string payload =
             frame_buffer.substr(FrameHeader::kHeaderBytes, frame.payload_length);
 
-        if (auto decoded = decode_session_request(payload, impl.options.limits);
-            decoded.ok()) {
-            last_session = decoded.value().session.to_session();
+        auto reply = dispatch(frame, payload, publishers);
+        if (reply.ok() && reply.value().size() > options.limits.max_frame_payload) {
+            reply = make_error(StatusCode::LimitExceeded,
+                               "the answer takes " + std::to_string(reply.value().size()) +
+                                   " bytes, a frame may carry " +
+                                   std::to_string(options.limits.max_frame_payload));
         }
-
-        auto reply = dispatch(frame, payload);
         if (!reply.ok()) {
-            (void)send_error(socket.handle(), frame.request_id, reply.status().code(),
-                             reply.status().message());
-            if (frame.op == Op::Hello) {
+            auto told = send_error(socket.handle(), frame.request_id, reply.status().code(),
+                                   reply.status().message());
+            if (frame.op == Op::Hello || !told.ok()) {
                 break;  // a peer that cannot handshake gets no further service
             }
             continue;
@@ -343,40 +525,55 @@ void FabricNode::handle_connection(std::intptr_t socket_handle) {
             FrameHeader{PRIORITY_FABRIC_FORMAT_VERSION, Op::Response, 0, frame.request_id,
                         static_cast<std::uint32_t>(response.size())},
             response);
-        auto sent = net::send_all(socket.handle(), out.data(), out.size());
+        auto sent = net::send_all(socket.handle(), out.data(), out.size(), wait);
+        if (frame.op == Op::Shutdown) {
+            stopping.store(true);  // not before the peer has its answer
+        }
         if (!sent.ok()) {
             break;
         }
     }
-    socket.shutdown_both();
 
     // A publisher that lost its socket is treated as gone. Nothing is inferred about the
-    // process itself: the fabric advances the epoch, which is a durable, explainable act.
-    if (impl.options.fence_on_disconnect && last_session.valid() && !impl.stopping.load()) {
-        (void)impl.runtime->advance_epoch(last_session, "publisher socket closed");
+    // process itself: the fabric advances the epoch, which is a durable, explainable act. One
+    // advance covers everybody, so the first session that still may ask for it is enough.
+    if (options.fence_on_disconnect && !stopping.load()) {
+        for (auto it = publishers.rbegin(); it != publishers.rend(); ++it) {
+            if (runtime->advance_epoch(*it, "publisher socket closed").ok()) {
+                break;
+            }
+        }
     }
 }
 
-Result<std::string> FabricNode::dispatch(const FrameHeader& frame, const std::string& payload) {
-    Impl& impl = *impl_;
-    const Limits& limits = impl.options.limits;
+Result<std::string> FabricNode::Impl::dispatch(const FrameHeader& frame,
+                                               const std::string& payload,
+                                               std::vector<Session>& publishers) {
+    const Limits& limits = options.limits;
+
+    if (!is_request(frame.op)) {
+        return make_error(StatusCode::ProtocolError,
+                          "operation '" + std::string(to_string(frame.op)) +
+                              "' is not valid in this position");
+    }
 
     if (frame.op == Op::Hello) {
         auto request = decode_hello(payload, limits);
         if (!request.ok()) {
             return request.status();
         }
-        auto session = impl.runtime->grant_authority(request.value().publisher,
+        auto session = runtime->grant_authority(request.value().publisher,
                                                      request.value().boot);
         if (!session.ok()) {
             return session.status();
         }
+        remember(publishers, session.value());
         HelloResponse response;
-        response.node_id = impl.node_id;
-        response.node_boot = impl.node_boot;
+        response.node_id = node_id;
+        response.node_boot = node_boot;
         response.epoch = session.value().epoch;
         response.token = session.value().token;
-        response.state_generation = impl.runtime->state_generation();
+        response.state_generation = runtime->state_generation();
         response.node_pid = current_process_id();
         return encode_hello_response(response);
     }
@@ -387,6 +584,18 @@ Result<std::string> FabricNode::dispatch(const FrameHeader& frame, const std::st
     }
     const Session session = request.value().session.to_session();
     const std::string& inner = request.value().inner;
+    if (carries_no_payload(frame.op) && !inner.empty()) {
+        return make_error(StatusCode::ProtocolError,
+                          "operation '" + std::string(to_string(frame.op)) + "' takes no payload, " +
+                              std::to_string(inner.size()) + " unexpected byte(s)");
+    }
+    // Every request, also one that only reads: a cached session cannot outlive a fence, an
+    // epoch advance or a takeover.
+    auto authorized = runtime->check_session(session);
+    if (!authorized.ok()) {
+        return authorized.status();
+    }
+    remember(publishers, session);
 
     switch (frame.op) {
         case Op::DefineClass: {
@@ -394,7 +603,7 @@ Result<std::string> FabricNode::dispatch(const FrameHeader& frame, const std::st
             if (!definition.ok()) {
                 return definition.status();
             }
-            auto generation = impl.runtime->define_class(session, definition.value());
+            auto generation = runtime->define_class(session, definition.value());
             if (!generation.ok()) {
                 return generation.status();
             }
@@ -405,7 +614,7 @@ Result<std::string> FabricNode::dispatch(const FrameHeader& frame, const std::st
             if (!definition.ok()) {
                 return definition.status();
             }
-            auto generation = impl.runtime->define_scope(session, definition.value());
+            auto generation = runtime->define_scope(session, definition.value());
             if (!generation.ok()) {
                 return generation.status();
             }
@@ -416,7 +625,7 @@ Result<std::string> FabricNode::dispatch(const FrameHeader& frame, const std::st
             if (!definition.ok()) {
                 return definition.status();
             }
-            auto generation = impl.runtime->define_policy(session, definition.value());
+            auto generation = runtime->define_policy(session, definition.value());
             if (!generation.ok()) {
                 return generation.status();
             }
@@ -427,7 +636,7 @@ Result<std::string> FabricNode::dispatch(const FrameHeader& frame, const std::st
             if (!definition.ok()) {
                 return definition.status();
             }
-            auto generation = impl.runtime->define_subject(session, definition.value());
+            auto generation = runtime->define_subject(session, definition.value());
             if (!generation.ok()) {
                 return generation.status();
             }
@@ -438,7 +647,7 @@ Result<std::string> FabricNode::dispatch(const FrameHeader& frame, const std::st
             if (!assignment.ok()) {
                 return assignment.status();
             }
-            auto generation = impl.runtime->assign(session, assignment.value());
+            auto generation = runtime->assign(session, assignment.value());
             if (!generation.ok()) {
                 return generation.status();
             }
@@ -449,7 +658,7 @@ Result<std::string> FabricNode::dispatch(const FrameHeader& frame, const std::st
             if (!decoded.ok()) {
                 return decoded.status();
             }
-            auto generation = impl.runtime->retire_assignment(session, decoded.value().first,
+            auto generation = runtime->retire_assignment(session, decoded.value().first,
                                                              decoded.value().second);
             if (!generation.ok()) {
                 return generation.status();
@@ -461,7 +670,7 @@ Result<std::string> FabricNode::dispatch(const FrameHeader& frame, const std::st
             if (!query.ok()) {
                 return query.status();
             }
-            const PriorityDecision decision = impl.runtime->evaluate(query.value());
+            const PriorityDecision decision = runtime->evaluate(query.value());
             return encode_decision(decision);
         }
         case Op::AdvanceEpoch: {
@@ -469,7 +678,7 @@ Result<std::string> FabricNode::dispatch(const FrameHeader& frame, const std::st
             if (!reason.ok()) {
                 return reason.status();
             }
-            auto epoch = impl.runtime->advance_epoch(session, reason.value());
+            auto epoch = runtime->advance_epoch(session, reason.value());
             if (!epoch.ok()) {
                 return epoch.status();
             }
@@ -480,7 +689,7 @@ Result<std::string> FabricNode::dispatch(const FrameHeader& frame, const std::st
             if (!request_fence.ok()) {
                 return request_fence.status();
             }
-            auto fenced = impl.runtime->fence(session, request_fence.value().publisher,
+            auto fenced = runtime->fence(session, request_fence.value().publisher,
                                               request_fence.value().boot,
                                               request_fence.value().reason);
             if (!fenced.ok()) {
@@ -489,40 +698,47 @@ Result<std::string> FabricNode::dispatch(const FrameHeader& frame, const std::st
             return std::string("");
         }
         case Op::Stats: {
-            return encode_stats_reply(impl.runtime->stats(), impl.runtime->state_stats(),
-                                      impl.node_boot, impl.node_id);
+            return encode_stats_reply(runtime->stats(), runtime->state_stats(),
+                                      node_boot, node_id);
         }
         case Op::Checkpoint: {
-            auto generation = impl.runtime->checkpoint();
+            auto generation = runtime->checkpoint();
             if (!generation.ok()) {
                 return generation.status();
             }
             return encode_generation(generation.value());
         }
         case Op::Integrity: {
-            return encode_integrity_reply(impl.runtime->integrity_report());
+            return encode_integrity_reply(runtime->integrity_report());
         }
         case Op::Audit: {
-            auto entries = impl.runtime->audit(limits.max_audit_return);
+            // As many of the newest entries as one frame can carry, oldest first.
+            const auto entries = runtime->audit(limits.max_audit_return);
+            std::vector<std::string> blobs;
+            std::size_t bytes = 4;
+            for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
+                std::string blob = encode_audit_entry(*it);
+                bytes += 4 + blob.size();
+                if (bytes > limits.max_frame_payload) {
+                    break;
+                }
+                blobs.push_back(std::move(blob));
+            }
             Encoder encoder;
-            encoder.u32(static_cast<std::uint32_t>(entries.size()));
-            for (const auto& entry : entries) {
-                const std::string blob = encode_audit_entry(entry);
-                encoder.str(blob);
+            encoder.u32(static_cast<std::uint32_t>(blobs.size()));
+            for (auto it = blobs.rbegin(); it != blobs.rend(); ++it) {
+                encoder.str(*it);
             }
             return encoder.take();
         }
         case Op::Ping:
             return std::string("");
         case Op::Shutdown: {
-            if (!impl.options.allow_remote_shutdown) {
+            if (!options.allow_remote_shutdown) {
                 return make_error(StatusCode::Unauthorized,
                                   "this node does not accept remote shutdown requests");
             }
-            (void)session;
-            impl.stopping.store(true);
-            impl.listener.close();
-            return std::string("");
+            return std::string("");  // the connection stops the node once this is sent
         }
         case Op::Hello:
         case Op::HelloAck:
@@ -535,93 +751,85 @@ Result<std::string> FabricNode::dispatch(const FrameHeader& frame, const std::st
                           "' is not valid in this position");
 }
 
-VoidResult FabricNode::send_error(std::intptr_t socket_handle, std::uint64_t request_id,
-                                 StatusCode code, std::string_view message) {
+VoidResult FabricNode::Impl::send_error(std::intptr_t socket_handle, std::uint64_t request_id,
+                                       StatusCode code, std::string_view message) const {
     const std::string payload = encode_error_reply(code, message);
     const std::string frame =
         encode_frame(FrameHeader{PRIORITY_FABRIC_FORMAT_VERSION, Op::Error, 0, request_id,
                                  static_cast<std::uint32_t>(payload.size())},
                      payload);
-    return net::send_all(socket_handle, frame.data(), frame.size());
+    // Bounded even without an idle timeout: a peer that takes no error is not waited for.
+    const std::uint32_t bound = options.idle_timeout_ms != 0 ? options.idle_timeout_ms : 5000;
+    return net::send_all(socket_handle, frame.data(), frame.size(), net::Wait{bound, &stopping});
 }
 
 VoidResult FabricNode::start() {
-    if (!impl_ || !impl_->listening) {
+    if (!impl_) {
+        return make_error(StatusCode::NotReady, "the node was never constructed");
+    }
+    Impl& impl = *impl_;
+    std::lock_guard<std::mutex> stop_guard(impl.stop_mutex);
+    std::lock_guard<std::mutex> guard(impl.bookkeeping);
+    if (!impl.listening || impl.stopping) {
         return make_error(StatusCode::NotReady, "the node is not listening");
     }
-    {
-        std::lock_guard<std::mutex> guard(impl_->bookkeeping);
-        if (impl_->owns_serve_thread) {
-            return make_error(StatusCode::AlreadyExists, "the node is already serving");
-        }
-        impl_->owns_serve_thread = true;
+    if (impl.owns_serve_thread || impl.accepting) {
+        return make_error(StatusCode::AlreadyExists, "the node is already serving");
     }
-    impl_->serve_thread = std::thread([this]() { (void)serve(); });
+    try {
+        impl.serve_thread = std::thread([&impl]() { (void)impl.accept_loop(); });
+    } catch (const std::exception& error) {
+        return make_error(StatusCode::Internal,
+                          std::string("cannot start the accept thread: ") + error.what());
+    }
+    impl.owns_serve_thread = true;
     return VoidResult{};
 }
 
 void FabricNode::stop() {
-    if (!impl_) {
-        return;
+    if (impl_) {
+        impl_->stop();
     }
-    Impl& impl = *impl_;
+}
+
+void FabricNode::Impl::stop() {
     // No node worker ever calls stop(), so waiting here cannot deadlock the work being
     // awaited; it only makes a concurrent second call wait its turn.
-    std::lock_guard<std::mutex> stop_guard(impl.stop_mutex);
-    const bool first = !impl.stopping.exchange(true);
-    if (first) {
-        // 1. stop accepting new work
-        impl.listener.close();
-    }
+    std::lock_guard<std::mutex> stop_guard(stop_mutex);
 
-    // 2. wake every in-flight connection so it can observe the stop flag and leave
-    std::vector<std::intptr_t> sockets;
+    // 1. everybody who waits for a socket looks at this flag; nobody else touches their sockets
+    stopping = true;
+
+    // 2. the accept loop ends first, so that no connection can be added behind this call
+    std::thread serving;
     {
-        std::lock_guard<std::mutex> guard(impl.bookkeeping);
-        sockets = impl.live_sockets;
+        std::lock_guard<std::mutex> guard(bookkeeping);
+        serving = std::move(serve_thread);
+        owns_serve_thread = false;
     }
-    for (std::intptr_t handle : sockets) {
-        net::Socket view(handle);
-        view.shutdown_both();
-        (void)view.release();
+    if (serving.joinable()) {
+        serving.join();
     }
-
-    // 3. join outside the bookkeeping lock: a worker takes that lock on its way out, so
-    //    holding it here would deadlock the very work being awaited.
-    std::vector<Impl::Worker> workers;
+    std::vector<Worker> remaining;
     {
-        std::lock_guard<std::mutex> guard(impl.bookkeeping);
-        workers = std::move(impl.workers);
-        impl.workers.clear();
+        std::unique_lock<std::mutex> guard(bookkeeping);
+        accept_ended.wait(guard, [this]() { return !accepting; });
+        listening = false;
+        remaining = std::move(workers);
+        workers.clear();
     }
-    const auto self = std::this_thread::get_id();
-    for (auto& worker : workers) {
-        if (!worker.thread.joinable()) {
-            continue;
+    listener.close();
+
+    // 3. join outside the bookkeeping lock
+    for (auto& worker : remaining) {
+        if (worker.thread.joinable()) {
+            worker.thread.join();
         }
-        if (worker.thread.get_id() == self) {
-            // A worker asking for shutdown must not try to join itself.
-            worker.thread.detach();
-            continue;
-        }
-        worker.thread.join();
     }
 
-    {
-        std::lock_guard<std::mutex> guard(impl.bookkeeping);
-        if (impl.owns_serve_thread && impl.serve_thread.joinable() &&
-            impl.serve_thread.get_id() != self) {
-            impl.serve_thread.join();
-        } else if (impl.owns_serve_thread && impl.serve_thread.joinable()) {
-            impl.serve_thread.detach();
-        }
-        impl.owns_serve_thread = false;
+    if (runtime) {
+        (void)runtime->close();
     }
-
-    if (impl.runtime) {
-        (void)impl.runtime->close();
-    }
-    impl.listening = false;
 }
 
 std::uint16_t FabricNode::port() const noexcept {

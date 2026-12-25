@@ -10,6 +10,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "priority_fabric/decision.hpp"
@@ -103,9 +104,14 @@ public:
     ///                                             other boot of that publisher Superseded,
     ///                                             and issues a fresh token
     ///
-    /// The advancement is durable before the grant is returned.
+    /// The advancement is durable before the grant is returned. \p reason is what the audit
+    /// log says about a new grant.
     [[nodiscard]] Result<Session> grant_authority(const PublisherId& publisher,
-                                                  const BootId& boot);
+                                                  const BootId& boot,
+                                                  std::string_view reason = {});
+
+    /// Checks a session against the live authority table without changing anything.
+    [[nodiscard]] VoidResult check_session(const Session& actor) const;
 
     /// Fences a specific publisher incarnation. Every later mutation that carries its
     /// session is rejected with Fenced. Fencing an already-fenced or unknown boot is an

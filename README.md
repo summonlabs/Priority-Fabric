@@ -157,8 +157,8 @@ state/
 Commit protocol — never acknowledged before the state is durable:
 
 ```
-validate -> bind authority -> plan -> reserve -> journal pending -> perform
-         -> verify -> commit -> retire/cleanup
+validate -> bind authority -> plan -> reserve -> journal pending -> commit
+         -> perform -> verify -> retire/cleanup
 ```
 
 * Every record carries a CRC-32C framing checksum **and** a truncated HMAC-SHA256 tag under a
@@ -199,14 +199,15 @@ pf_probe --port N --mode publish|query|takeover|hold|garbage|stats|integrity
 `pfctl` speaks only the public runtime API, so it cannot bypass a single validation. Use
 `--shared` for read-only commands against a live node: the durable records are self-describing
 and self-checked, so a reader that never mutates cannot be misled by a writer appending in
-parallel.
+parallel. A runtime opened this way holds no authority and refuses every mutation.
 
 ## Validation
 
 Nine in-process suites and one real multiprocess suite run under CTest:
 
 `identity`, `precedence`, `evaluation`, `durability`, `property`, `adversarial`,
-`concurrency`, `restart`, `transport`, `multiprocess`, plus a labelled benchmark.
+`concurrency`, `restart`, `transport`, `multiprocess`, plus a labelled benchmark. Four
+`contract_*` suites hold one case for each promise of this document that was once broken.
 
 The multiprocess suite starts `pf_node` and `pf_probe` as separate operating-system processes,
 talks to them over real loopback TCP, kills them with the operating system's own termination and

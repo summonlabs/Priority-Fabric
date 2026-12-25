@@ -8,12 +8,12 @@
 // The library is usable as a static archive (default) or as a shared library.
 // PRIORITY_FABRIC_SHARED is defined by the build system only when the shared
 // flavour is selected.
-#if defined(_WIN32) && defined(PRIORITY_FABRIC_SHARED)
-#if defined(PRIORITY_FABRIC_BUILDING)
-#define PF_API __declspec(dllexport)
-#else
-#define PF_API __declspec(dllimport)
-#endif
+//
+// An exported class with members of the standard library is warning C4251, which
+// is an error here. On Windows every symbol therefore leaves the library through
+// a module definition file (WINDOWS_EXPORT_ALL_SYMBOLS), and nothing is marked.
+#if !defined(_WIN32) && defined(PRIORITY_FABRIC_SHARED)
+#define PF_API __attribute__((visibility("default")))
 #else
 #define PF_API
 #endif

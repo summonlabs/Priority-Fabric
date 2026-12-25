@@ -31,12 +31,13 @@ public:
         std::string host = "127.0.0.1";
         std::uint16_t port = 0;
         Limits limits{};
-        /// Socket-level receive/send deadline in milliseconds. This is a failure detector,
+        /// Deadline in milliseconds for connecting, for sending a request and for each part of
+        /// its reply; it does not start again with every byte. This is a failure detector,
         /// not a latency budget: a deadline expiring always produces an error and never a
         /// successful result. The value bounds the time a client can be blocked by a dead
         /// peer; it does not bound a test or a request's legitimate duration.
         std::uint32_t io_deadline_ms = 30000;
-        /// Bounded retry while the listener is coming up.
+        /// Bounded retry while the listener is coming up, at most Limits::max_connect_attempts.
         std::uint32_t connect_attempts = 100;
         std::uint32_t connect_retry_delay_ms = 20;
     };
@@ -49,6 +50,8 @@ public:
     NodeClient& operator=(NodeClient&&) noexcept;
 
     [[nodiscard]] VoidResult connect(const Options& options);
+    /// False after an exchange that failed in the transport: a late reply must not meet the
+    /// next request, so the caller connects again.
     [[nodiscard]] bool connected() const noexcept;
     void disconnect();
 

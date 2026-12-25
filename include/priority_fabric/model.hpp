@@ -119,8 +119,8 @@ struct PF_API PolicyDef {
 struct PF_API SubjectDef {
     SubjectId id;
     Generation generation = Generation::unset();
-    std::vector<SubjectId> inherits_from;
-    std::string description;
+    std::vector<SubjectId> inherits_from{};
+    std::string description{};
 };
 
 /// An authoritative statement that a subject holds a priority class in a scope.

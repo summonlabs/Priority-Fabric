@@ -102,6 +102,14 @@ bool is_printable_text(std::string_view text) noexcept {
                 return false;
             }
         }
+        // The first continuation byte tells a valid code point from an overlong form, a
+        // surrogate, a value above U+10FFFF and the C1 controls, which terminals obey.
+        const auto second = static_cast<std::uint8_t>(text[i + 1]);
+        if ((lead == 0xC2u && second < 0xA0u) || (lead == 0xE0u && second < 0xA0u) ||
+            (lead == 0xEDu && second > 0x9Fu) || (lead == 0xF0u && second < 0x90u) ||
+            (lead == 0xF4u && second > 0x8Fu)) {
+            return false;
+        }
         i += length;
     }
     return true;

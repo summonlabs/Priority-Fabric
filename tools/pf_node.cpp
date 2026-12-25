@@ -5,12 +5,17 @@
 // pf_node: the process that owns a fabric state directory and serves the framed protocol.
 
 #include <atomic>
+#include <charconv>
 #include <chrono>
+#include <condition_variable>
+#include <cstdint>
 #include <cstdlib>
 #include <iostream>
+#include <mutex>
+#include <set>
 #include <string>
+#include <system_error>
 #include <thread>
-#include <vector>
 
 #include "priority_fabric/node.hpp"
 #include "priority_fabric/version.hpp"
@@ -30,7 +35,6 @@ struct Arguments {
     bool allow_remote_shutdown = true;
     bool allow_non_loopback = false;
     bool advance_epoch_on_open = true;
-    bool valid = false;
 };
 
 void usage() {
@@ -53,7 +57,23 @@ void usage() {
         "  --help                   print this text and exit\n";
 }
 
+/// A whole decimal number up to \p highest. "1x", "-1" and an empty text are refused.
+bool to_number(const std::string& text, std::uint64_t highest, std::uint64_t& out) {
+    const char* const end = text.data() + text.size();
+    std::uint64_t value = 0;
+    const auto parsed = std::from_chars(text.data(), end, value);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || value > highest) {
+        return false;
+    }
+    out = value;
+    return true;
+}
+
+/// Ten years: longer than any run, short enough for the arithmetic of the clock.
+constexpr std::uint64_t kLongestRunMs = 315360000000ull;
+
 bool parse(int argc, char** argv, Arguments& arguments) {
+    std::set<std::string> given;
     for (int i = 1; i < argc; ++i) {
         const std::string flag(argv[i]);
         const auto next = [&](std::string& out) {
@@ -64,6 +84,22 @@ bool parse(int argc, char** argv, Arguments& arguments) {
             out = argv[++i];
             return true;
         };
+        const auto number = [&](std::uint64_t highest, std::uint64_t& out) {
+            std::string value;
+            if (!next(value)) {
+                return false;
+            }
+            if (!to_number(value, highest, out)) {
+                std::cerr << "pf_node: " << flag << " takes a number from 0 to " << highest
+                          << ", not '" << value << "'\n";
+                return false;
+            }
+            return true;
+        };
+        if (!given.insert(flag).second) {
+            std::cerr << "pf_node: " << flag << " is given twice\n";
+            return false;
+        }
         if (flag == "--help" || flag == "-h") {
             usage();
             std::exit(0);
@@ -85,31 +121,31 @@ bool parse(int argc, char** argv, Arguments& arguments) {
                 return false;
             }
         } else if (flag == "--port") {
-            std::string value;
-            if (!next(value)) {
+            std::uint64_t value = 0;
+            if (!number(65535, value)) {
                 return false;
             }
-            arguments.port = static_cast<std::uint16_t>(std::strtoul(value.c_str(), nullptr, 10));
+            arguments.port = static_cast<std::uint16_t>(value);
         } else if (flag == "--run-for-ms") {
-            std::string value;
-            if (!next(value)) {
+            if (!number(kLongestRunMs, arguments.run_for_ms)) {
                 return false;
             }
-            arguments.run_for_ms = std::strtoull(value.c_str(), nullptr, 10);
         } else if (flag == "--max-connections") {
-            std::string value;
-            if (!next(value)) {
+            std::uint64_t value = 0;
+            if (!number(pf::compiled_limits_ceiling().max_connections, value)) {
                 return false;
             }
-            arguments.max_connections =
-                static_cast<std::uint32_t>(std::strtoul(value.c_str(), nullptr, 10));
+            if (value == 0) {
+                std::cerr << "pf_node: --max-connections must be at least 1\n";
+                return false;
+            }
+            arguments.max_connections = static_cast<std::uint32_t>(value);
         } else if (flag == "--idle-timeout-ms") {
-            std::string value;
-            if (!next(value)) {
+            std::uint64_t value = 0;
+            if (!number(4294967295u, value)) {
                 return false;
             }
-            arguments.idle_timeout_ms =
-                static_cast<std::uint32_t>(std::strtoul(value.c_str(), nullptr, 10));
+            arguments.idle_timeout_ms = static_cast<std::uint32_t>(value);
         } else if (flag == "--fence-on-disconnect") {
             arguments.fence_on_disconnect = true;
         } else if (flag == "--no-remote-shutdown") {
@@ -130,7 +166,6 @@ bool parse(int argc, char** argv, Arguments& arguments) {
         std::cerr << "pf_node: --state is required\n";
         return false;
     }
-    arguments.valid = true;
     return true;
 }
 
@@ -162,18 +197,20 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    std::atomic<bool> timer_done{true};
+    std::atomic<bool> time_is_up{false};
+    std::mutex timer_mutex;
+    std::condition_variable timer_wake;
+    bool ended = false;
     std::thread timer;
     if (arguments.run_for_ms > 0) {
-        timer_done.store(false);
-        timer = std::thread([&node, &timer_done, &arguments]() {
-            const auto deadline = std::chrono::steady_clock::now() +
-                                  std::chrono::milliseconds(arguments.run_for_ms);
-            while (std::chrono::steady_clock::now() < deadline) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        timer = std::thread([&]() {
+            std::unique_lock<std::mutex> lock(timer_mutex);
+            if (timer_wake.wait_for(lock, std::chrono::milliseconds(arguments.run_for_ms),
+                                    [&ended]() { return ended; })) {
+                return;  // the node was stopped by a request before its time was up
             }
+            time_is_up.store(true);
             node.stop();
-            timer_done.store(true);
         });
     }
 
@@ -186,20 +223,31 @@ int main(int argc, char** argv) {
                   << " " << node.node_boot().hex() << std::endl;
     }
 
-    // serve() returns as soon as the listener is closed, whether by stop() from the timer, by
-    // a Shutdown request, or by the process being told to end.
+    // serve() returns when the timer calls stop(), after a Shutdown request, or when the
+    // listener failed. The timer can be faster than this call.
     auto served = node.serve();
-    if (!served.ok() && !arguments.quiet) {
+    const bool failed = !served.ok() && !time_is_up.load();
+    if (failed) {
         std::cerr << "pf_node: " << served.status().to_string() << "\n";
     }
-    node.stop();
+    {
+        std::lock_guard<std::mutex> lock(timer_mutex);
+        ended = true;
+    }
+    timer_wake.notify_all();
     if (timer.joinable()) {
         timer.join();
     }
+    node.stop();
     if (!arguments.quiet) {
         std::cout << "pf_node: stopped after serving "
-                  << static_cast<unsigned long long>(node.connections_accepted())
+                  << node.connections_accepted()
                   << " connection(s)" << std::endl;
     }
-    return served.ok() ? 0 : 1;
+    // Without a ready file the first line is the only place that names the port.
+    if (!std::cout && arguments.ready_file.empty()) {
+        std::cerr << "pf_node: the output could not be written\n";
+        return 1;
+    }
+    return failed ? 1 : 0;
 }

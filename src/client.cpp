@@ -4,6 +4,8 @@
 
 #include "priority_fabric/client.hpp"
 
+#include <algorithm>
+#include <cstddef>
 #include <string>
 #include <utility>
 
@@ -44,24 +46,32 @@ struct ClientState {
 
 /// Sends one request and reads exactly one reply frame. Every failure path returns an error;
 /// there is no path on which a malformed, mismatched or unauthenticated reply becomes a
-/// successful result.
-Result<std::string> round_trip(ClientState& impl, Op op, const std::string& body) {
-    if (!impl.socket.valid()) {
-        return make_error(StatusCode::NotReady, "the client is not connected");
+/// successful result. \p in_step says whether the connection can carry another request.
+Result<std::string> exchange(ClientState& impl, Op op, const std::string& body, bool& in_step) {
+    in_step = false;
+    if (body.size() > impl.options.limits.max_frame_payload) {
+        in_step = true;  // nothing was sent
+        return make_error(StatusCode::LimitExceeded,
+                          "the request takes " + std::to_string(body.size()) +
+                              " bytes, a frame may carry " +
+                              std::to_string(impl.options.limits.max_frame_payload));
     }
+    const net::Wait wait{impl.options.io_deadline_ms, nullptr};
+    std::size_t received = 0;
     const std::uint64_t request_id = impl.next_request_id++;
     const std::string frame = encode_frame(
         FrameHeader{PRIORITY_FABRIC_FORMAT_VERSION, op, 0, request_id,
                     static_cast<std::uint32_t>(body.size())},
         body);
-    auto sent = net::send_all(impl.socket.handle(), frame.data(), frame.size());
+    auto sent = net::send_all(impl.socket.handle(), frame.data(), frame.size(), wait);
     if (!sent.ok()) {
         return sent.status();
     }
 
     std::string header_bytes(FrameHeader::kHeaderBytes, '\0');
     auto header_status =
-        net::recv_exact(impl.socket.handle(), header_bytes.data(), header_bytes.size());
+        net::recv_exact(impl.socket.handle(), header_bytes.data(), header_bytes.size(), wait,
+                        received);
     if (!header_status.ok()) {
         return header_status.status();
     }
@@ -85,7 +95,10 @@ Result<std::string> round_trip(ClientState& impl, Op op, const std::string& body
                           "the node answered with '" + std::string(to_string(reply.op)) +
                               "' where a reply was expected");
     }
-    if (reply.request_id != request_id) {
+    // Requests count from one: an error for request zero speaks about the connection itself, for
+    // example that the node already serves its maximum.
+    const bool about_connection = reply.op == Op::Error && reply.request_id == 0;
+    if (reply.request_id != request_id && !about_connection) {
         return make_error(StatusCode::ProtocolError,
                           "the reply names request " + std::to_string(reply.request_id) +
                               " but request " + std::to_string(request_id) + " was sent");
@@ -94,7 +107,8 @@ Result<std::string> round_trip(ClientState& impl, Op op, const std::string& body
     std::string remainder(static_cast<std::size_t>(reply.payload_length) +
                               FrameHeader::kTrailerBytes,
                           '\0');
-    auto body_status = net::recv_exact(impl.socket.handle(), remainder.data(), remainder.size());
+    auto body_status = net::recv_exact(impl.socket.handle(), remainder.data(), remainder.size(),
+                                       wait, received);
     if (!body_status.ok()) {
         return body_status.status();
     }
@@ -110,9 +124,39 @@ Result<std::string> round_trip(ClientState& impl, Op op, const std::string& body
         if (!error.ok()) {
             return error.status();
         }
+        // The node ends the connection after such an error and after a refused handshake.
+        in_step = !about_connection && op != Op::Hello;
         return Status::failure(error.value().code, error.value().message);
     }
+    in_step = true;
     return payload;
+}
+
+/// One exchange. A connection whose state is not known afterwards is closed: a late reply must
+/// not meet the next request.
+Result<std::string> round_trip(ClientState& impl, Op op, const std::string& body) {
+    if (!impl.socket.valid()) {
+        return make_error(StatusCode::NotReady, "the client is not connected");
+    }
+    bool in_step = false;
+    auto reply = exchange(impl, op, body, in_step);
+    if (!in_step) {
+        impl.socket.close();
+    }
+    return reply;
+}
+
+/// For the operations that are answered with an empty payload.
+VoidResult expect_empty(const Result<std::string>& payload) {
+    if (!payload.ok()) {
+        return payload.status();
+    }
+    if (!payload.value().empty()) {
+        return make_error(StatusCode::ProtocolError,
+                          "the reply carries " + std::to_string(payload.value().size()) +
+                              " byte(s) where none are expected");
+    }
+    return VoidResult{};
 }
 
 }  // namespace
@@ -134,18 +178,14 @@ VoidResult NodeClient::connect(const Options& options) {
     if (options.port == 0) {
         return make_error(StatusCode::InvalidArgument, "no port was given");
     }
-    impl_->options = options;
-    auto socket = net::connect_to(options.host, options.port, options.connect_attempts,
-                                  options.connect_retry_delay_ms);
+    auto socket = net::connect_to(
+        options.host, options.port,
+        std::min(options.connect_attempts, options.limits.max_connect_attempts),
+        options.connect_retry_delay_ms, options.io_deadline_ms);
     if (!socket.ok()) {
         return socket.status();
     }
-    if (options.io_deadline_ms > 0) {
-        auto deadline = net::set_io_deadline(socket.value().handle(), options.io_deadline_ms);
-        if (!deadline.ok()) {
-            return deadline.status();
-        }
-    }
+    impl_->options = options;
     impl_->socket = std::move(socket.value());
     impl_->session = Session{};
     impl_->next_request_id = 1;
@@ -176,7 +216,7 @@ Result<HelloResponse> NodeClient::hello(const PublisherId& publisher, const Boot
     HelloRequest request;
     request.publisher = publisher;
     request.boot = boot;
-    request.client_label = std::string(bound_text(client_label, 128));
+    request.client_label = bound_text(client_label, 128);
     request.nonce = impl_->next_request_id;
 
     auto payload = round_trip(*impl_, Op::Hello, encode_hello(request));
@@ -279,10 +319,7 @@ VoidResult NodeClient::fence(const PublisherId& publisher, const BootId& boot,
         *impl_, Op::Fence,
         encode_session_request(impl_->session,
                                encode_fence_request(publisher, boot, reason)));
-    if (!payload.ok()) {
-        return payload.status();
-    }
-    return VoidResult{};
+    return expect_empty(payload);
 }
 
 Result<PriorityDecision> NodeClient::evaluate(const PriorityQuery& query) {
@@ -329,19 +366,13 @@ Result<IntegrityReport> NodeClient::integrity() {
 VoidResult NodeClient::ping() {
     auto payload =
         round_trip(*impl_, Op::Ping, encode_session_request(impl_->session, std::string()));
-    if (!payload.ok()) {
-        return payload.status();
-    }
-    return VoidResult{};
+    return expect_empty(payload);
 }
 
 VoidResult NodeClient::shutdown_node() {
     auto payload =
         round_trip(*impl_, Op::Shutdown, encode_session_request(impl_->session, std::string()));
-    if (!payload.ok()) {
-        return payload.status();
-    }
-    return VoidResult{};
+    return expect_empty(payload);
 }
 
 }  // namespace pf

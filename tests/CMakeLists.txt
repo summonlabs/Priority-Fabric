@@ -61,3 +61,19 @@ if(PRIORITY_FABRIC_BUILD_TOOLS)
     priority_fabric_apply_warnings(pf_bench)
     add_test(NAME pf.benchmark COMMAND pf_bench --quick)
 endif()
+
+# One case for each documented promise that was once broken.
+if(PRIORITY_FABRIC_BUILD_TOOLS)
+    foreach(part storage network evaluation state)
+        add_executable(pf_contract_${part} main.cpp support.cpp multiprocess/process.cpp test_contract_${part}.cpp)
+        target_link_libraries(pf_contract_${part} PRIVATE PriorityFabric::priorityfabric)
+        target_include_directories(pf_contract_${part} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+        priority_fabric_apply_warnings(pf_contract_${part})
+        target_compile_definitions(pf_contract_${part} PRIVATE
+            PF_NODE_EXECUTABLE="$<TARGET_FILE:pf_node>"
+            PF_PROBE_EXECUTABLE="$<TARGET_FILE:pf_probe>"
+            PF_CTL_EXECUTABLE="$<TARGET_FILE:pfctl>")
+        add_dependencies(pf_contract_${part} pf_node pf_probe pfctl)
+        add_test(NAME pf.contract_${part} COMMAND pf_contract_${part})
+    endforeach()
+endif()

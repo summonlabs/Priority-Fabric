@@ -52,13 +52,6 @@ constexpr std::array<EnumName, 5> kAssignmentKinds{{
     {"default", 4},
 }};
 
-constexpr std::array<EnumName, 4> kAuthorityStates{{
-    {"granted", 0},
-    {"superseded", 1},
-    {"fenced", 2},
-    {"expired", 3},
-}};
-
 }  // namespace
 
 const char* to_string(ClassKind kind) noexcept {

@@ -83,16 +83,11 @@ bool same_assignment_content(const PriorityAssignment& a, const PriorityAssignme
 /// True when p target is reachable from p start by following \p next edges, without
 /// ever traversing the edges of \p excluded.
 template <typename Id, typename NextFn>
-bool reaches(const Id& start, const Id& target, const Id& excluded, std::size_t bound,
-             NextFn next) {
+bool reaches(const Id& start, const Id& target, const Id& excluded, NextFn next) {
     std::vector<Id> stack;
     std::set<Id> visited;
     stack.push_back(start);
-    std::size_t steps = 0;
-    while (!stack.empty()) {
-        if (++steps > bound) {
-            return false;
-        }
+    while (!stack.empty()) {  // ends by itself: every node is expanded once
         const Id current = stack.back();
         stack.pop_back();
         if (current == target) {
@@ -109,6 +104,144 @@ bool reaches(const Id& start, const Id& target, const Id& excluded, std::size_t 
         }
     }
     return false;
+}
+
+/// Length of the longest path from \p start along \p next. The graph has no cycles, so the
+/// levels run out; \p population ends the walk in a graph that was damaged.
+template <typename Id, typename NextFn>
+std::size_t longest_walk(const Id& start, std::size_t population, NextFn next) {
+    std::set<Id> frontier;
+    frontier.insert(start);
+    std::size_t length = 0;
+    while (length <= population) {
+        std::set<Id> reached;
+        for (const Id& node : frontier) {
+            for (const Id& id : next(node)) {
+                reached.insert(id);
+            }
+        }
+        if (reached.empty()) {
+            break;
+        }
+        frontier = std::move(reached);
+        ++length;
+    }
+    return length;
+}
+
+/// Length of the longest chain that would run through \p self once it has \p parents: the
+/// ancestors above it and, when it is redefined, the descendants that already hang below it.
+template <typename Map, typename Id, typename ParentsFn>
+std::size_t chain_length_through(const Map& map, const Id& self, const std::vector<Id>& parents,
+                                 ParentsFn parents_of) {
+    std::size_t above = 0;
+    for (const Id& parent : parents) {
+        const std::size_t length =
+            longest_walk(parent, map.size(), [&map, &parents_of](const Id& node) {
+                const auto it = map.find(node);
+                return it == map.end() ? std::vector<Id>{} : parents_of(it->second.definition);
+            });
+        above = std::max(above, length + 1u);
+    }
+    if (map.find(self) == map.end()) {
+        return above;
+    }
+    std::map<Id, std::vector<Id>> children;
+    for (const auto& entry : map) {
+        for (const Id& parent : parents_of(entry.second.definition)) {
+            children[parent].push_back(entry.first);
+        }
+    }
+    return above + longest_walk(self, map.size(), [&children](const Id& node) {
+               const auto it = children.find(node);
+               return it == children.end() ? std::vector<Id>{} : it->second;
+           });
+}
+
+std::vector<PolicyScopeId> scope_parents(const PolicyScopeDef& definition) {
+    std::vector<PolicyScopeId> out;
+    if (definition.parent.has_value()) {
+        out.push_back(*definition.parent);
+    }
+    return out;
+}
+
+// ---- incarnations of one publisher -------------------------------------------------------
+
+/// The authority records of one publisher, without the incarnation \p self.
+struct IncarnationRecords {
+    std::size_t total = 0;
+    std::size_t fenced = 0;
+    /// Every incarnation that is not fenced, oldest grant first. At most the last one can hold
+    /// live authority, because each grant supersedes the others.
+    std::vector<std::pair<std::uint64_t, BootId>> open;
+};
+
+IncarnationRecords other_incarnations(const StateImage& image, const PublisherId& publisher,
+                                      const BootId& self) {
+    IncarnationRecords out;
+    for (auto it = image.authority.lower_bound({publisher, BootId{}});
+         it != image.authority.end() && it->first.first == publisher; ++it) {
+        if (it->first.second == self) {
+            continue;
+        }
+        ++out.total;
+        if (it->second.state == AuthorityState::Fenced) {
+            ++out.fenced;
+        } else {
+            out.open.emplace_back(it->second.token.value, it->first.second);
+        }
+    }
+    std::sort(out.open.begin(), out.open.end());
+    return out;
+}
+
+/// Makes room for the record of \p self by dropping the oldest ended incarnations of the same
+/// publisher; without a record they hold no authority either. A fence is final, so a fenced
+/// incarnation keeps its record. The choice depends only on fencing tokens: a replay, which
+/// sees grants live that a restart had expired, drops the same ones.
+void make_room_for_incarnation(StateImage& image, const PublisherId& publisher,
+                               const BootId& self, std::size_t keep_newest) {
+    IncarnationRecords others = other_incarnations(image, publisher, self);
+    std::size_t next = 0;
+    while (others.total >= image.limits.max_boots_per_publisher &&
+           others.open.size() - next > keep_newest) {
+        image.authority.erase({publisher, others.open[next].second});
+        ++next;
+        --others.total;
+    }
+}
+
+/// Refuses a record for an incarnation of a publisher the bounds leave no room for.
+VoidResult check_incarnation_bounds(const StateImage& image, const PublisherId& publisher,
+                                    const BootId& self, std::size_t keep_newest, bool replay) {
+    const IncarnationRecords others = other_incarnations(image, publisher, self);
+    const std::size_t kept = others.fenced + std::min(others.open.size(), keep_newest);
+    if (kept >= image.limits.max_boots_per_publisher) {
+        return make_error(StatusCode::LimitExceeded,
+                          "publisher '" + publisher.str() + "' already holds " +
+                              std::to_string(kept) + " incarnations, limit is " +
+                              std::to_string(image.limits.max_boots_per_publisher));
+    }
+    if (replay || others.total > 0 ||
+        image.authority.find({publisher, self}) != image.authority.end()) {
+        return VoidResult{};
+    }
+    std::size_t publishers = 0;
+    const PublisherId* previous = nullptr;
+    for (const auto& entry : image.authority) {
+        if (previous == nullptr || !(*previous == entry.first.first)) {
+            ++publishers;
+            previous = &entry.first.first;
+        }
+    }
+    if (publishers >= image.limits.max_publishers) {
+        return make_error(StatusCode::LimitExceeded,
+                          "the fabric already knows " + std::to_string(publishers) +
+                              " publishers, limit is " +
+                              std::to_string(image.limits.max_publishers));
+    }
+    return VoidResult{};
 }
 
 }  // namespace
@@ -140,14 +273,7 @@ bool class_implies(const StateImage& image, const PriorityClassId& candidate,
     std::vector<PriorityClassId> stack;
     std::set<PriorityClassId> visited;
     stack.push_back(candidate);
-    std::size_t steps = 0;
-    const std::size_t bound =
-        (static_cast<std::size_t>(image.limits.max_classes) + 1u) *
-        (static_cast<std::size_t>(image.limits.max_inheritance_depth) + 1u);
-    while (!stack.empty()) {
-        if (++steps > bound) {
-            return false;
-        }
+    while (!stack.empty()) {  // ends by itself: every class is expanded once
         const PriorityClassId current = stack.back();
         stack.pop_back();
         if (current == required) {
@@ -277,8 +403,6 @@ VoidResult validate_inheritance(const StateImage& image, const PriorityClassId& 
     for (const auto& parent : parents) {
         const bool cyclic = reaches<PriorityClassId>(
             parent, self, self,
-            (static_cast<std::size_t>(image.limits.max_classes) + 1u) *
-                (static_cast<std::size_t>(image.limits.max_inheritance_depth) + 1u),
             [&image](const PriorityClassId& node) {
                 const auto it = image.classes.find(node);
                 if (it == image.classes.end()) {
@@ -340,8 +464,6 @@ VoidResult validate_subject_inheritance(const StateImage& image, const SubjectId
     for (const auto& parent : parents) {
         const bool cyclic = reaches<SubjectId>(
             parent, self, self,
-            (static_cast<std::size_t>(image.limits.max_subjects) + 1u) *
-                (static_cast<std::size_t>(image.limits.max_inheritance_depth) + 1u),
             [&image](const SubjectId& node) {
                 const auto it = image.subjects.find(node);
                 if (it == image.subjects.end()) {
@@ -609,8 +731,8 @@ Result<StateImage> decode_state(const std::string& payload, const Limits& limits
     }
     image.health_detail = std::move(health_detail.value());
 
-    auto read_entity_count = [&decoder, &limits](std::uint32_t bound,
-                                                 const char* what) -> Result<std::uint32_t> {
+    auto read_entity_count = [&decoder](std::uint32_t bound,
+                                        const char* what) -> Result<std::uint32_t> {
         auto count = decoder.u32();
         if (!count.ok()) {
             return count.status();
@@ -789,7 +911,8 @@ Result<StateImage> decode_state(const std::string& payload, const Limits& limits
         image.assignments.emplace(entry.assignment.id, std::move(entry));
     }
 
-    auto authority_count = read_entity_count(limits.max_publishers, "authority records");
+    auto authority_count = read_entity_count(
+        limits.max_publishers * limits.max_boots_per_publisher, "authority records");
     if (!authority_count.ok()) {
         return authority_count.status();
     }
@@ -950,11 +1073,18 @@ Result<Mutation> decode_mutation(const std::string& payload, const Limits& limit
         return epoch.status();
     }
     mutation.epoch = FabricEpoch{epoch.value()};
-    auto publisher = decoder.id<PublisherTag>();
-    if (!publisher.ok()) {
-        return publisher.status();
+    // The epoch a node advances when it takes over a store names no publisher.
+    auto publisher_text = decoder.str(limits.max_id_length);
+    if (!publisher_text.ok()) {
+        return publisher_text.status();
     }
-    mutation.publisher = std::move(publisher.value());
+    if (!publisher_text.value().empty() || mutation.op != MutationOp::AdvanceEpoch) {
+        auto publisher = PublisherId::from_canonical(publisher_text.value(), limits);
+        if (!publisher.ok()) {
+            return publisher.status();
+        }
+        mutation.publisher = std::move(publisher.value());
+    }
     auto boot_bytes = decoder.raw(BootId::kSize);
     if (!boot_bytes.ok()) {
         return boot_bytes.status();
@@ -972,7 +1102,8 @@ Result<Mutation> decode_mutation(const std::string& payload, const Limits& limit
         return recorded_at.status();
     }
     mutation.recorded_at_ms = recorded_at.value();
-    auto reason = decoder.str(limits.max_note_length);
+    // The fabric's own reasons do not shrink with a lowered note limit.
+    auto reason = decoder.str(compiled_limits_ceiling().max_note_length);
     if (!reason.ok()) {
         return reason.status();
     }
@@ -1114,6 +1245,8 @@ VoidResult check_precedence_free(const StateImage& image, const PriorityClassId&
     return VoidResult{};
 }
 
+}  // namespace
+
 VoidResult check_authority(const StateImage& image, const Mutation& mutation) {
     if (mutation.publisher.valid() == false || mutation.boot.is_zero()) {
         return make_error(StatusCode::Unauthorized,
@@ -1157,13 +1290,12 @@ VoidResult check_authority(const StateImage& image, const Mutation& mutation) {
     return VoidResult{};
 }
 
-}  // namespace
+namespace {
 
-VoidResult validate_mutation(const StateImage& image, const Mutation& mutation, bool replay) {
-    // Structural validation is deliberately identical on the commit path and on replay: a
-    // record that would not be accepted today must not be resurrected by a restart. Only the
-    // authority binding is replay-invariant, and that lives in apply_mutation.
-    (void)replay;
+/// Structural validation is the same on the commit path and on replay, with one exception:
+/// the bounds marked !replay are checked when a change is made, and a store that already holds
+/// more still loads.
+VoidResult validate_structure(const StateImage& image, const Mutation& mutation, bool replay) {
     switch (mutation.op) {
         case MutationOp::DefineClass: {
             const auto& definition = mutation.cls;
@@ -1191,6 +1323,17 @@ VoidResult validate_mutation(const StateImage& image, const Mutation& mutation, 
                 return depth.status();
             }
             const auto existing = image.classes.find(definition.id);
+            if (!replay && existing != image.classes.end() &&
+                existing->second.definition.inherits_from != definition.inherits_from &&
+                chain_length_through(image.classes, definition.id, definition.inherits_from,
+                                     [](const PriorityClassDef& node) {
+                                         return node.inherits_from;
+                                     }) > image.limits.max_inheritance_depth) {
+                return make_error(StatusCode::LimitExceeded,
+                                  "the classes that inherit from '" + definition.id.str() +
+                                      "' would exceed the inheritance depth limit of " +
+                                      std::to_string(image.limits.max_inheritance_depth));
+            }
             if (existing == image.classes.end()) {
                 if (image.classes.size() >= image.limits.max_classes) {
                     return make_error(StatusCode::LimitExceeded,
@@ -1265,6 +1408,17 @@ VoidResult validate_mutation(const StateImage& image, const Mutation& mutation, 
                 }
             }
             const auto existing = image.scopes.find(definition.id);
+            // The bound counts the scopes of a chain, the queried one included.
+            if (!replay && definition.parent.has_value() &&
+                (existing == image.scopes.end() ||
+                 existing->second.definition.parent != definition.parent) &&
+                chain_length_through(image.scopes, definition.id, scope_parents(definition),
+                                     scope_parents) >= image.limits.max_scope_depth) {
+                return make_error(StatusCode::LimitExceeded,
+                                  "a scope chain through '" + definition.id.str() +
+                                      "' would exceed the depth limit of " +
+                                      std::to_string(image.limits.max_scope_depth));
+            }
             if (existing == image.scopes.end()) {
                 if (image.scopes.size() >= image.limits.max_scopes) {
                     return make_error(StatusCode::LimitExceeded,
@@ -1356,6 +1510,17 @@ VoidResult validate_mutation(const StateImage& image, const Mutation& mutation, 
                 return inheritance.status();
             }
             const auto existing = image.subjects.find(definition.id);
+            if (!replay &&
+                (existing == image.subjects.end() ||
+                 existing->second.definition.inherits_from != definition.inherits_from) &&
+                chain_length_through(image.subjects, definition.id, definition.inherits_from,
+                                     [](const SubjectDef& node) { return node.inherits_from; }) >
+                    image.limits.max_inheritance_depth) {
+                return make_error(StatusCode::LimitExceeded,
+                                  "an inheritance chain through subject '" + definition.id.str() +
+                                      "' would exceed the depth limit of " +
+                                      std::to_string(image.limits.max_inheritance_depth));
+            }
             if (existing == image.subjects.end()) {
                 if (image.subjects.size() >= image.limits.max_subjects) {
                     return make_error(StatusCode::LimitExceeded,
@@ -1526,44 +1691,51 @@ VoidResult validate_mutation(const StateImage& image, const Mutation& mutation, 
                 return make_error(StatusCode::InvalidArgument,
                                   "authority request carries an all-zero boot id");
             }
-            std::size_t boots = 0;
-            for (const auto& entry : image.authority) {
-                if (entry.first.first == mutation.publisher) {
-                    ++boots;
-                    if (entry.first.second == mutation.boot) {
-                        if (entry.second.state == AuthorityState::Fenced) {
-                            // Fencing an incarnation is final. A process that was fenced must
-                            // come back with a fresh boot id, which is what minting a boot id
-                            // per process start guarantees.
-                            return make_error(StatusCode::Fenced,
-                                              "publisher '" + mutation.publisher.str() +
-                                                  "' incarnation " + mutation.boot.hex() +
-                                                  " was fenced; it cannot be granted authority "
-                                                  "again");
-                        }
-                        if (entry.second.state == AuthorityState::Granted) {
-                            return VoidResult{};  // idempotent re-registration
-                        }
-                    }
+            const auto known = image.authority.find({mutation.publisher, mutation.boot});
+            if (known != image.authority.end()) {
+                if (known->second.state == AuthorityState::Fenced) {
+                    // Fencing an incarnation is final. A process that was fenced must come back
+                    // with a fresh boot id, which is what minting a boot id per process start
+                    // guarantees.
+                    return make_error(StatusCode::Fenced,
+                                      "publisher '" + mutation.publisher.str() +
+                                          "' incarnation " + mutation.boot.hex() +
+                                          " was fenced; it cannot be granted authority again");
+                }
+                if (known->second.state == AuthorityState::Granted) {
+                    return VoidResult{};  // idempotent re-registration
                 }
             }
-            if (boots >= image.limits.max_boots_per_publisher) {
-                return make_error(StatusCode::LimitExceeded,
-                                  "publisher '" + mutation.publisher.str() + "' already holds " +
-                                      std::to_string(boots) +
-                                      " incarnations, limit is " +
-                                      std::to_string(image.limits.max_boots_per_publisher));
-            }
-            return VoidResult{};
+            return check_incarnation_bounds(image, mutation.publisher, mutation.boot, 0, replay);
         }
         case MutationOp::FenceAuthority: {
             if (!mutation.fence_publisher.valid() || mutation.fence_boot.is_zero()) {
                 return make_error(StatusCode::InvalidArgument,
                                   "fence request names no publisher incarnation");
             }
-            return VoidResult{};
+            if (replay) {
+                return VoidResult{};
+            }
+            auto reason = check_text_bounds(mutation.reason, image.limits.max_note_length,
+                                            "fence reason");
+            if (!reason.ok()) {
+                return reason.status();
+            }
+            if (image.authority.find({mutation.fence_publisher, mutation.fence_boot}) !=
+                image.authority.end()) {
+                return VoidResult{};
+            }
+            return check_incarnation_bounds(image, mutation.fence_publisher, mutation.fence_boot,
+                                            1, replay);
         }
         case MutationOp::AdvanceEpoch: {
+            if (!replay && !mutation.system) {
+                auto reason = check_text_bounds(mutation.reason, image.limits.max_note_length,
+                                                "epoch reason");
+                if (!reason.ok()) {
+                    return reason.status();
+                }
+            }
             if (!image.epoch.next().has_value()) {
                 return make_error(StatusCode::Overflow,
                                   "the fabric epoch counter is exhausted");
@@ -1573,6 +1745,8 @@ VoidResult validate_mutation(const StateImage& image, const Mutation& mutation, 
     }
     return make_error(StatusCode::Internal, "unknown mutation operation");
 }
+
+}  // namespace
 
 // ---------------------------------------------------------------------------------------
 // Mutation application
@@ -1598,7 +1772,11 @@ bool is_idempotent(const StateImage& image, const Mutation& mutation) {
             const auto it = image.policies.find(mutation.policy.id);
             return it != image.policies.end() &&
                    same_policy_content(it->second.definition, mutation.policy) &&
-                   same_authority_binding(it->second.provenance, mutation);
+                   same_authority_binding(it->second.provenance, mutation) &&
+                   // Binding the policy to a newer scope generation changes the state. The
+                   // second half replays journals that recorded such a request as a no-op.
+                   (it->second.definition.scope_generation == mutation.policy.scope_generation ||
+                    mutation.resulting_generation == image.generation);
         }
         case MutationOp::DefineSubject: {
             const auto it = image.subjects.find(mutation.subject.id);
@@ -1674,7 +1852,10 @@ Generation bump(const StateImage& image, const Mutation& mutation) {
             return it->second.assignment.generation.next().value_or(Generation::unset());
         }
         case MutationOp::GrantAuthority:
-            return image.next_fencing_token == 0 ? Generation::unset() : Generation::first();
+            return image.next_fencing_token == 0 ||
+                           image.next_fencing_token == std::numeric_limits<std::uint64_t>::max()
+                       ? Generation::unset()
+                       : Generation::first();
         case MutationOp::FenceAuthority:
             return Generation::first();
         case MutationOp::AdvanceEpoch:
@@ -1775,8 +1956,40 @@ Generation preview_entity_generation(const StateImage& image, const Mutation& mu
     return bump(image, mutation);
 }
 
+VoidResult validate_mutation(const StateImage& image, const Mutation& mutation, bool replay) {
+    auto structure = validate_structure(image, mutation, replay);
+    if (!structure.ok()) {
+        return structure.status();
+    }
+    if (replay) {
+        return VoidResult{};
+    }
+    // Everything that can refuse a change does so here, before the caller journals it: a
+    // refused attempt must leave no record behind.
+    if (!mutation.system) {
+        auto authority = check_authority(image, mutation);
+        if (!authority.ok()) {
+            return authority.status();
+        }
+    }
+    if (!preview_entity_generation(image, mutation).is_set()) {
+        return make_error(StatusCode::Overflow, "the generation or fencing token counter of the "
+                                                "changed entity is exhausted");
+    }
+    // A record the decoder refuses would degrade the store at the next start.
+    auto readable = decode_mutation(encode_mutation(mutation), image.limits);
+    if (!readable.ok()) {
+        return make_error(readable.status().code() == StatusCode::LimitExceeded
+                              ? StatusCode::LimitExceeded
+                              : StatusCode::InvalidArgument,
+                          "the change could not be read back from the journal: " +
+                              readable.status().message());
+    }
+    return VoidResult{};
+}
+
 VoidResult apply_mutation(StateImage& image, const Mutation& mutation, bool replay) {
-    auto validated = validate_mutation(image, mutation, replay);
+    auto validated = validate_structure(image, mutation, replay);
     if (!validated.ok()) {
         return validated.status();
     }
@@ -1870,7 +2083,9 @@ VoidResult apply_mutation(StateImage& image, const Mutation& mutation, bool repl
                 return VoidResult{};
             }
             if (content_unchanged(image, mutation)) {
-                image.policies.at(mutation.policy.id).provenance = provenance;
+                PolicyEntry& kept = image.policies.at(mutation.policy.id);
+                kept.provenance = provenance;
+                kept.definition.scope_generation = mutation.policy.scope_generation;
                 break;
             }
             PolicyDef definition = mutation.policy;
@@ -1930,6 +2145,11 @@ VoidResult apply_mutation(StateImage& image, const Mutation& mutation, bool repl
             entry.active = true;
             const SubjectId subject = entry.assignment.subject;
             const PriorityAssignmentId id = entry.assignment.id;
+            const auto previous = image.assignments.find(id);
+            if (previous != image.assignments.end()) {
+                auto& former = image.assignments_by_subject[previous->second.assignment.subject];
+                former.erase(std::remove(former.begin(), former.end(), id), former.end());
+            }
             image.assignments[id] = std::move(entry);
             auto& bucket = image.assignments_by_subject[subject];
             const auto position =
@@ -1968,10 +2188,13 @@ VoidResult apply_mutation(StateImage& image, const Mutation& mutation, bool repl
                 image.next_fencing_token == std::numeric_limits<std::uint64_t>::max()) {
                 return make_error(StatusCode::Overflow, "the fencing token counter is exhausted");
             }
+            make_room_for_incarnation(image, mutation.publisher, mutation.boot, 0);
+            // A restart or the epoch that a takeover advances has already expired the grant
+            // that is replaced here; a replay still sees it live. Both end superseded.
             for (auto& entry : image.authority) {
                 if (entry.first.first == mutation.publisher &&
                     entry.first.second != mutation.boot &&
-                    entry.second.state == AuthorityState::Granted) {
+                    entry.second.state != AuthorityState::Fenced) {
                     entry.second.state = AuthorityState::Superseded;
                 }
             }
@@ -1992,6 +2215,7 @@ VoidResult apply_mutation(StateImage& image, const Mutation& mutation, bool repl
             }
             auto it = image.authority.find({mutation.fence_publisher, mutation.fence_boot});
             if (it == image.authority.end()) {
+                make_room_for_incarnation(image, mutation.fence_publisher, mutation.fence_boot, 1);
                 AuthorityEntry entry;
                 entry.publisher = mutation.fence_publisher;
                 entry.boot = mutation.fence_boot;

@@ -15,6 +15,7 @@
 #include <windows.h>
 #else
 #include <csignal>
+#include <fcntl.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -67,7 +68,10 @@ ChildProcess::~ChildProcess() {
 }
 
 ChildProcess::ChildProcess(ChildProcess&& other) noexcept
-    : handle_(other.handle_),
+    :
+#if defined(_WIN32)
+      handle_(other.handle_),
+#endif
       os_pid_(other.os_pid_),
       pid_(other.pid_),
       exit_code_(other.exit_code_),
@@ -202,9 +206,10 @@ bool ChildProcess::running() const noexcept {
     if (os_pid_ <= 0) {
         return false;
     }
-    int status = 0;
-    const pid_t result = ::waitpid(os_pid_, &status, WNOHANG);
-    return result == 0;
+    // Looks without collecting the child, so that wait() still finds the exit code.
+    siginfo_t info{};
+    return ::waitid(P_PID, static_cast<id_t>(os_pid_), &info, WEXITED | WNOHANG | WNOWAIT) == 0 &&
+           info.si_pid == 0;
 #endif
 }
 

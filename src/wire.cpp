@@ -87,7 +87,7 @@ std::string encode_frame(const FrameHeader& header, std::string_view payload) {
     append_le(frame, static_cast<std::uint64_t>(header.op), 2);
     append_le(frame, header.flags, 4);
     append_le(frame, header.request_id, 8);
-    append_le(frame, static_cast<std::uint64_t>(payload.size()), 4);
+    append_le(frame, payload.size(), 4);
     frame.append(payload);
     append_le(frame, crc32c(frame.data(), frame.size()), 4);
     return frame;
@@ -225,6 +225,11 @@ Result<HelloResponse> decode_hello_response(const std::string& payload, const Li
     auto finished = decoder.finish();
     if (!finished.ok()) {
         return finished.status();
+    }
+    if (response.node_boot.is_zero() || !response.epoch.is_established() ||
+        !response.token.is_valid()) {
+        return make_error(StatusCode::ProtocolError,
+                          "the handshake reply grants no usable authority");
     }
     return response;
 }
@@ -544,7 +549,8 @@ Result<ErrorReply> decode_error_reply(const std::string& payload, const Limits& 
     if (!code.ok()) {
         return code.status();
     }
-    if (code.value() > static_cast<std::uint16_t>(StatusCode::BoundaryViolation)) {
+    if (code.value() == static_cast<std::uint16_t>(StatusCode::Ok) ||
+        code.value() > static_cast<std::uint16_t>(StatusCode::BoundaryViolation)) {
         return make_error(StatusCode::ProtocolError,
                           "error reply carries an undefined status code");
     }

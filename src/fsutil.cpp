@@ -41,7 +41,7 @@ std::string errno_text() {
 
 Status io_error(std::string_view what, const std::filesystem::path& path) {
     return make_error(StatusCode::IoError,
-                      std::string(what) + " '" + path.string() + "' failed: " + errno_text());
+                      std::string(what) + " '" + path_text(path) + "' failed: " + errno_text());
 }
 
 std::filesystem::path temporary_sibling(const std::filesystem::path& path,
@@ -52,6 +52,11 @@ std::filesystem::path temporary_sibling(const std::filesystem::path& path,
 }
 
 }  // namespace
+
+std::string path_text(const std::filesystem::path& path) {
+    const std::u8string text = path.u8string();
+    return std::string(reinterpret_cast<const char*>(text.data()), text.size());
+}
 
 File::~File() {
     if (fd_ >= 0) {
@@ -163,6 +168,9 @@ VoidResult write_all(File& file, const void* data, std::size_t size) {
 #else
         const ssize_t n = ::write(file.descriptor(), bytes + written, chunk);
 #endif
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
         if (n < 0) {
             return make_error(StatusCode::IoError,
                               "writing a durable file failed: " + errno_text());
@@ -188,6 +196,9 @@ VoidResult read_exact(File& file, void* data, std::size_t size) {
 #else
         const ssize_t n = ::read(file.descriptor(), bytes + read_bytes, size - read_bytes);
 #endif
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
         if (n < 0) {
             return make_error(StatusCode::IoError,
                               "reading a durable file failed: " + errno_text());
@@ -216,12 +227,40 @@ VoidResult flush_to_platform(File& file) {
     return VoidResult{};
 }
 
+void flush_quietly(File& file) noexcept {
+    if (file.valid()) {
+#if defined(_WIN32)
+        (void)::_commit(file.descriptor());
+#else
+        (void)::fsync(file.descriptor());
+#endif
+    }
+}
+
+VoidResult sync_directory(const std::filesystem::path& directory) {
+#if defined(_WIN32)
+    (void)directory;  // NTFS journals the names; a flushed file has a durable name.
+    return VoidResult{};
+#else
+    const int fd = ::open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) {
+        return io_error("open directory", directory);
+    }
+    File handle(fd);
+    // Some file systems do not support flushing a directory and say so with EINVAL.
+    if (::fsync(fd) != 0 && errno != EINVAL) {
+        return io_error("flush directory", directory);
+    }
+    return VoidResult{};
+#endif
+}
+
 Result<std::uint64_t> file_size(const std::filesystem::path& path) {
     std::error_code ec;
     const auto size = std::filesystem::file_size(path, ec);
     if (ec) {
         return make_error(StatusCode::IoError,
-                          "cannot determine the size of '" + path.string() + "': " + ec.message());
+                          "cannot determine the size of '" + path_text(path) + "': " + ec.message());
     }
     return static_cast<std::uint64_t>(size);
 }
@@ -233,17 +272,21 @@ VoidResult truncate_file(const std::filesystem::path& path, std::uint64_t size) 
                     _S_IREAD | _S_IWRITE) != 0) {
         return io_error("open for truncation", path);
     }
-    const int rc = ::_chsize_s(fd, static_cast<__int64>(size));
-    (void)::_close(fd);
-    if (rc != 0) {
+    File file(fd);
+    if (::_chsize_s(fd, static_cast<__int64>(size)) != 0) {
         return io_error("truncate", path);
     }
 #else
-    if (::truncate(path.c_str(), static_cast<off_t>(size)) != 0) {
+    const int fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
+    if (fd < 0) {
+        return io_error("open for truncation", path);
+    }
+    File file(fd);
+    if (::ftruncate(fd, static_cast<off_t>(size)) != 0) {
         return io_error("truncate", path);
     }
 #endif
-    return VoidResult{};
+    return flush_to_platform(file);
 }
 
 Result<std::string> read_all(const std::filesystem::path& path, std::uint64_t max_bytes) {
@@ -255,7 +298,7 @@ Result<std::string> read_all(const std::filesystem::path& path, std::uint64_t ma
     }
     if (size.value() > max_bytes) {
         return make_error(StatusCode::LimitExceeded,
-                          "durable artifact '" + path.string() + "' is " +
+                          "durable artifact '" + path_text(path) + "' is " +
                               std::to_string(size.value()) + " bytes, limit is " +
                               std::to_string(max_bytes));
     }
@@ -294,7 +337,7 @@ VoidResult atomic_replace(const std::filesystem::path& source,
                                 code == ERROR_LOCK_VIOLATION) &&
                                !directory;
         if (!transient || attempt >= 100) {
-            return make_error(StatusCode::IoError, "atomic replace of '" + destination.string() +
+            return make_error(StatusCode::IoError, "atomic replace of '" + path_text(destination) +
                                                        "' failed with error " +
                                                        std::to_string(code));
         }
@@ -313,7 +356,7 @@ VoidResult remove_file(const std::filesystem::path& path) {
     const bool removed = std::filesystem::remove(path, ec);
     if (ec) {
         return make_error(StatusCode::IoError,
-                          "removing '" + path.string() + "' failed: " + ec.message());
+                          "removing '" + path_text(path) + "' failed: " + ec.message());
     }
     (void)removed;
     return VoidResult{};
@@ -324,25 +367,33 @@ VoidResult ensure_directory(const std::filesystem::path& path) {
     if (std::filesystem::exists(path, ec)) {
         if (ec) {
             return make_error(StatusCode::IoError,
-                              "probing '" + path.string() + "' failed: " + ec.message());
+                              "probing '" + path_text(path) + "' failed: " + ec.message());
         }
         if (!std::filesystem::is_directory(path, ec) || ec) {
             return make_error(StatusCode::InvalidArgument,
-                              "'" + path.string() + "' exists but is not a directory");
+                              "'" + path_text(path) + "' exists but is not a directory");
         }
         return VoidResult{};
     }
     std::filesystem::create_directories(path, ec);
     if (ec) {
         return make_error(StatusCode::IoError,
-                          "creating '" + path.string() + "' failed: " + ec.message());
+                          "creating '" + path_text(path) + "' failed: " + ec.message());
     }
     return VoidResult{};
 }
 
-bool exists(const std::filesystem::path& path) noexcept {
+Result<bool> probe(const std::filesystem::path& path) {
     std::error_code ec;
-    return std::filesystem::exists(path, ec) && !ec;
+    const auto type = std::filesystem::status(path, ec).type();
+    if (type == std::filesystem::file_type::not_found) {
+        return false;
+    }
+    if (ec) {
+        return make_error(StatusCode::IoError,
+                          "cannot examine '" + path_text(path) + "': " + ec.message());
+    }
+    return true;
 }
 
 Result<std::pair<std::uint64_t, std::uint64_t>> directory_bytes(
@@ -353,7 +404,7 @@ Result<std::pair<std::uint64_t, std::uint64_t>> directory_bytes(
     std::filesystem::directory_iterator it(directory, ec);
     if (ec) {
         return make_error(StatusCode::IoError,
-                          "cannot enumerate '" + directory.string() + "': " + ec.message());
+                          "cannot enumerate '" + path_text(directory) + "': " + ec.message());
     }
     for (const auto& entry : it) {
         if (entries >= max_entries) {
@@ -448,10 +499,10 @@ Result<FileLock> FileLock::acquire(const std::filesystem::path& path) {
         if (error == ERROR_SHARING_VIOLATION || error == ERROR_LOCK_VIOLATION) {
             return make_error(StatusCode::AlreadyExists,
                               "another live process already holds the fabric state directory '"
-                                  + path.parent_path().string() + "'");
+                                  + path_text(path.parent_path()) + "'");
         }
         return make_error(StatusCode::IoError,
-                          "cannot take the state directory lock '" + path.string() +
+                          "cannot take the state directory lock '" + path_text(path) +
                               "' (error " + std::to_string(error) + ")");
     }
     lock.handle_ = handle;
@@ -464,7 +515,7 @@ Result<FileLock> FileLock::acquire(const std::filesystem::path& path) {
         (void)::close(descriptor);
         return make_error(StatusCode::AlreadyExists,
                           "another live process already holds the fabric state directory '" +
-                              path.parent_path().string() + "'");
+                              path_text(path.parent_path()) + "'");
     }
     lock.descriptor_ = descriptor;
 #endif
@@ -503,6 +554,9 @@ VoidResult write_atomic(const std::filesystem::path& path, const std::string& co
     if (!replaced.ok()) {
         (void)remove_file(temp);
         return replaced.status();
+    }
+    if (sync) {
+        return sync_directory(path.parent_path());
     }
     return VoidResult{};
 }

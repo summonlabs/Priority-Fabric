@@ -5,6 +5,8 @@
 #include "support.hpp"
 
 #include <atomic>
+#include <random>
+#include <string>
 #include <system_error>
 
 #include "priority_fabric/ident.hpp"
@@ -23,13 +25,23 @@ std::filesystem::path temporary_root() {
     return root;
 }
 
+/// Different in every process, so that suites running side by side share no directory.
+const std::string& process_tag() {
+    static const std::string tag = [] {
+        std::random_device device;
+        return std::to_string(device()) + "-" + std::to_string(device());
+    }();
+    return tag;
+}
+
 }  // namespace
 
 ScratchDirectory::ScratchDirectory(std::string_view label) {
     const std::uint64_t sequence = ++g_counter;
     const std::string name = "pf-" + std::string(label) + "-" +
                              std::to_string(static_cast<unsigned long long>(sequence)) + "-" +
-                             pf::BootId::from_seed(std::string(label) + std::to_string(sequence))
+                             pf::BootId::from_seed(std::string(label) + std::to_string(sequence) +
+                                                   process_tag())
                                  .hex()
                                  .substr(0, 12);
     path_ = temporary_root() / name;

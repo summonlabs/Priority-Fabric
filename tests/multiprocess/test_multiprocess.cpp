@@ -57,10 +57,16 @@ bool start_node(NodeProcess& node, std::string_view label,
         return false;
     }
     node.process = std::move(spawned.value());
-    if (!wait_until([&ready]() { return file_ready(ready); }, 600, 25)) {
-        return false;
-    }
-    const auto lines = read_lines(ready);
+    // Until the port can be read, or the child has ended without naming one. How long a loaded
+    // machine takes for that says nothing.
+    std::vector<std::string> lines;
+    (void)wait_until(
+        [&]() {
+            const bool alive = node.process.running();
+            lines = read_lines(ready);
+            return !find_value(lines, "port").empty() || !alive;
+        },
+        24000, 25);
     const std::string port = find_value(lines, "port");
     if (port.empty()) {
         return false;
@@ -189,9 +195,17 @@ PF_TEST(multiprocess, a_publisher_killed_while_connected_is_fenced_when_the_node
     PF_CHECK(wait_until([&hold_log]() { return file_ready(hold_log); }, 600, 25));
     holder.value().kill();
 
-    const ProbeRun after =
-        run_probe(node.directory, node.port,
-                  {"--mode", "query", "--boot", "holder", "--expect", "FENCED"}, "after");
+    // The node fences the lost publisher on its own time. A probe that said hello just before
+    // finds its session refused, and asks again.
+    ProbeRun after;
+    (void)wait_until(
+        [&]() {
+            after = run_probe(node.directory, node.port,
+                              {"--mode", "query", "--boot", "holder", "--expect", "FENCED"},
+                              "after");
+            return after.exit_code == 0;
+        },
+        100, 25);
     PF_CHECK_EQ(after.exit_code, 0);
     PF_CHECK_EQ(find_value(after.lines, "outcome"), std::string("FENCED"));
     const std::string epoch_now = find_value(after.lines, "epoch");

@@ -8,8 +8,11 @@
 #include "evaluate.hpp"
 
 #include <algorithm>
+#include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "priority_fabric/text.hpp"
@@ -104,18 +107,45 @@ EvidenceNote make_note(const AssignmentEntry& entry, const SubjectId& via, std::
     return note;
 }
 
+/// Bounds every human-readable text of a finished decision and takes its digest.
+void seal_decision(PriorityDecision& decision, const Limits& limits) {
+    const std::size_t bound = limits.max_description_length;
+    decision.reason = bound_text(decision.reason, bound);
+    for (auto& step : decision.chain) {
+        step.detail = bound_text(step.detail, bound);
+    }
+    for (auto& note : decision.superseded) {
+        note.reason = bound_text(note.reason, bound);
+    }
+    for (auto& note : decision.rejected_evidence) {
+        note.reason = bound_text(note.reason, bound);
+    }
+    for (auto& conflict : decision.conflicts) {
+        conflict = bound_text(conflict, bound);
+    }
+    decision.digest = compute_decision_digest(decision);
+}
+
 PriorityDecision rejected_decision(const Limits& limits, std::string code, std::string reason,
                                    FabricEpoch epoch, Generation generation) {
     PriorityDecision decision;
     decision.outcome = Outcome::Rejected;
     decision.authoritative = false;
     decision.reason_code = std::move(code);
-    decision.reason = bound_text(reason, limits.max_description_length);
+    decision.reason = std::move(reason);
     decision.resolution = "none";
     decision.epoch = epoch;
     decision.state_generation = generation;
-    decision.digest = compute_decision_digest(decision);
+    seal_decision(decision, limits);
     return decision;
+}
+
+/// True while the scope a policy is bound to still has the generation the policy was bound to.
+/// A policy that outlived its scope definition may restrict, but it authorizes nothing.
+bool policy_binding_current(const StateImage& image, const PolicyDef& policy) {
+    const auto scope = image.scopes.find(policy.scope);
+    return scope != image.scopes.end() &&
+           scope->second.definition.generation == policy.scope_generation;
 }
 
 struct ConflictMode {
@@ -133,8 +163,13 @@ ConflictMode effective_conflict_mode(const StateImage& image, const PolicyScopeI
     for (const auto& entry : image.policies) {
         if (entry.second.definition.scope == scope &&
             entry.second.definition.conflict_resolution.has_value()) {
-            out.mode = *entry.second.definition.conflict_resolution;
-            out.source = "policy:" + entry.first.str();
+            if (policy_binding_current(image, entry.second.definition)) {
+                out.mode = *entry.second.definition.conflict_resolution;
+                out.source = "policy:" + entry.first.str();
+            } else {
+                out.mode = ConflictResolution::Deny;
+                out.source = "stale_policy:" + entry.first.str();
+            }
             return out;
         }
     }
@@ -160,11 +195,13 @@ DefaultResolution resolve_unknown_default(const StateImage& image, const PolicyS
     for (const auto& level : chain.value()) {
         std::optional<PriorityClassId> candidate;
         std::string source;
+        bool current = true;
         for (const auto& entry : image.policies) {
             if (entry.second.definition.scope == level &&
                 entry.second.definition.unknown_default.has_value()) {
                 candidate = entry.second.definition.unknown_default;
                 source = "policy:" + entry.first.str();
+                current = policy_binding_current(image, entry.second.definition);
                 break;
             }
         }
@@ -179,6 +216,9 @@ DefaultResolution resolve_unknown_default(const StateImage& image, const PolicyS
             out.found = true;
             out.cls = *candidate;
             out.source = std::move(source);
+            if (!current) {
+                return out;  // the declaring policy is bound to a superseded scope generation
+            }
             const auto definition = image.classes.find(*candidate);
             if (definition == image.classes.end()) {
                 out.available = false;
@@ -252,7 +292,7 @@ PriorityDecision evaluate_query(const StateImage& image, const PriorityQuery& qu
             step.code = "epoch_superseded";
             step.detail = decision.reason;
             decision.chain.push_back(std::move(step));
-            decision.digest = compute_decision_digest(decision);
+            seal_decision(decision, limits);
             return decision;
         }
     }
@@ -276,7 +316,7 @@ PriorityDecision evaluate_query(const StateImage& image, const PriorityQuery& qu
         decision.resolution = "none";
         decision.epoch = image.epoch;
         decision.state_generation = image.generation;
-        decision.digest = compute_decision_digest(decision);
+        seal_decision(decision, limits);
         return decision;
     }
 
@@ -315,7 +355,7 @@ PriorityDecision evaluate_query(const StateImage& image, const PriorityQuery& qu
         decision.state_generation = image.generation;
         decision.policy_generation = effective_policy_generation;
         decision.scope_generation = query_scope_generation;
-        decision.digest = compute_decision_digest(decision);
+        seal_decision(decision, limits);
         return decision;
     }
     if (query.require_scope_generation.is_set() &&
@@ -332,12 +372,12 @@ PriorityDecision evaluate_query(const StateImage& image, const PriorityQuery& qu
         decision.state_generation = image.generation;
         decision.policy_generation = effective_policy_generation;
         decision.scope_generation = query_scope_generation;
-        decision.digest = compute_decision_digest(decision);
+        seal_decision(decision, limits);
         return decision;
     }
 
     const std::uint32_t step_budget =
-        std::max<std::uint32_t>(2, std::min<std::uint32_t>(
+        std::max<std::uint32_t>(1, std::min<std::uint32_t>(
                                         query.max_explanation_steps == 0
                                             ? limits.max_explanation_steps
                                             : query.max_explanation_steps,
@@ -358,9 +398,20 @@ PriorityDecision evaluate_query(const StateImage& image, const PriorityQuery& qu
     // ---- collect evidence ---------------------------------------------------------------
     std::vector<Candidate> accepted;
     std::vector<RejectedEvidence> rejected;
+    std::size_t refused_total = 0;
+    bool any_authority_rejection = false;
+    bool budget_exhausted = false;
+
+    // Refused evidence beyond the budget is counted instead of listed.
+    auto refuse = [&](RejectedEvidence item) {
+        ++refused_total;
+        any_authority_rejection = any_authority_rejection || item.authority_related;
+        if (rejected.size() < limits.max_query_steps) {
+            rejected.push_back(std::move(item));
+        }
+    };
 
     auto collect_for_subject = [&](const SubjectId& subject, std::uint32_t distance) {
-        std::size_t steps = 0;
         const auto bucket = image.assignments_by_subject.find(subject);
         if (bucket == image.assignments_by_subject.end()) {
             return;
@@ -371,17 +422,6 @@ PriorityDecision evaluate_query(const StateImage& image, const PriorityQuery& qu
                 continue;
             }
             const AssignmentEntry& assignment_entry = entry->second;
-            if (++steps > limits.max_query_steps) {
-                RejectedEvidence overflow;
-                overflow.entry = &assignment_entry;
-                overflow.via_subject = subject;
-                overflow.code = "evidence_scan_budget_exhausted";
-                overflow.detail = "subject '" + subject.str() + "' holds more assignments than "
-                                  "the evaluation budget of " +
-                                  std::to_string(limits.max_query_steps);
-                rejected.push_back(std::move(overflow));
-                return;
-            }
             if (distance > 0 && assignment_entry.assignment.kind != AssignmentKind::Inherited) {
                 continue;  // this assignment was not declared to propagate to descendants
             }
@@ -404,7 +444,7 @@ PriorityDecision evaluate_query(const StateImage& image, const PriorityQuery& qu
                                 (assignment_entry.retirement_reason.empty()
                                      ? std::string("no reason recorded")
                                      : assignment_entry.retirement_reason);
-                rejected.push_back(std::move(reject));
+                refuse(std::move(reject));
                 continue;
             }
 
@@ -420,7 +460,7 @@ PriorityDecision evaluate_query(const StateImage& image, const PriorityQuery& qu
                                 assignment_entry.provenance.publisher.str() + "' incarnation " +
                                 assignment_entry.provenance.boot.hex() +
                                 " which no longer holds authority";
-                rejected.push_back(std::move(reject));
+                refuse(std::move(reject));
                 continue;
             }
             if (assignment_entry.provenance.epoch != image.epoch) {
@@ -431,7 +471,7 @@ PriorityDecision evaluate_query(const StateImage& image, const PriorityQuery& qu
                                 std::to_string(assignment_entry.provenance.epoch.value) +
                                 " and the fabric is at epoch " +
                                 std::to_string(image.epoch.value);
-                rejected.push_back(std::move(reject));
+                refuse(std::move(reject));
                 continue;
             }
 
@@ -446,7 +486,7 @@ PriorityDecision evaluate_query(const StateImage& image, const PriorityQuery& qu
                                 assignment_entry.assignment.subject.str() + "' generation " +
                                 std::to_string(assignment_entry.assignment.subject_generation.value) +
                                 " which has been superseded";
-                rejected.push_back(std::move(reject));
+                refuse(std::move(reject));
                 continue;
             }
             const auto scope_node_for_assignment =
@@ -460,7 +500,7 @@ PriorityDecision evaluate_query(const StateImage& image, const PriorityQuery& qu
                                 "' generation " +
                                 std::to_string(assignment_entry.assignment.scope_generation.value) +
                                 " which has been superseded";
-                rejected.push_back(std::move(reject));
+                refuse(std::move(reject));
                 continue;
             }
             const auto class_node = image.classes.find(assignment_entry.assignment.cls);
@@ -469,7 +509,7 @@ PriorityDecision evaluate_query(const StateImage& image, const PriorityQuery& qu
                 reject.detail = "assignment '" + assignment_entry.assignment.id.str() +
                                 "' names class '" + assignment_entry.assignment.cls.str() +
                                 "' which is no longer registered";
-                rejected.push_back(std::move(reject));
+                refuse(std::move(reject));
                 continue;
             }
             if (class_node->second.definition.generation !=
@@ -481,12 +521,28 @@ PriorityDecision evaluate_query(const StateImage& image, const PriorityQuery& qu
                                 std::to_string(assignment_entry.assignment.class_generation.value) +
                                 " which has been superseded by generation " +
                                 std::to_string(class_node->second.definition.generation.value);
-                rejected.push_back(std::move(reject));
+                refuse(std::move(reject));
                 continue;
             }
             if (assignment_entry.assignment.policy.has_value()) {
                 const auto policy_node =
                     image.policies.find(*assignment_entry.assignment.policy);
+                if (policy_node != image.policies.end() &&
+                    policy_node->second.definition.generation ==
+                        assignment_entry.assignment.policy_generation &&
+                    !policy_binding_current(image, policy_node->second.definition)) {
+                    reject.code = "scope_generation_stale";
+                    reject.detail = "assignment '" + assignment_entry.assignment.id.str() +
+                                    "' names policy '" +
+                                    assignment_entry.assignment.policy->str() +
+                                    "' which is bound to scope '" +
+                                    policy_node->second.definition.scope.str() + "' generation " +
+                                    std::to_string(
+                                        policy_node->second.definition.scope_generation.value) +
+                                    " which has been superseded";
+                    refuse(std::move(reject));
+                    continue;
+                }
                 if (policy_node == image.policies.end() ||
                     policy_node->second.definition.generation !=
                         assignment_entry.assignment.policy_generation) {
@@ -498,7 +554,7 @@ PriorityDecision evaluate_query(const StateImage& image, const PriorityQuery& qu
                                     std::to_string(
                                         assignment_entry.assignment.policy_generation.value) +
                                     " which has been superseded";
-                    rejected.push_back(std::move(reject));
+                    refuse(std::move(reject));
                     continue;
                 }
             }
@@ -518,11 +574,16 @@ PriorityDecision evaluate_query(const StateImage& image, const PriorityQuery& qu
                                     "' is not visible in scope '" +
                                     assignment_entry.assignment.scope.str() +
                                     "' under the effective policy";
-                    rejected.push_back(std::move(reject));
+                    refuse(std::move(reject));
                     continue;
                 }
             }
 
+            // Usable evidence is never left out silently: what it says could decide otherwise.
+            if (accepted.size() >= limits.max_query_steps) {
+                budget_exhausted = true;
+                return;
+            }
             Candidate candidate;
             candidate.level = level;
             candidate.entry = &assignment_entry;
@@ -532,8 +593,59 @@ PriorityDecision evaluate_query(const StateImage& image, const PriorityQuery& qu
         }
     };
 
+    // Exception/override filtering: an assignment that names the class it displaces only
+    // applies when a strictly broader scope actually offers that class through an assignment
+    // that itself applies, so the broadest scopes are settled first.
+    auto drop_inapplicable = [&]() {
+        std::vector<bool> applies(accepted.size(), true);
+        for (std::size_t level = scopes.size(); level-- > 0;) {
+            for (std::size_t i = 0; i < accepted.size(); ++i) {
+                const auto& assignment = accepted[i].entry->assignment;
+                if (accepted[i].level != level) {
+                    continue;
+                }
+                if (!assignment.displaces.has_value()) {
+                    applies[i] = assignment.kind != AssignmentKind::Exception;
+                    continue;
+                }
+                bool offered = false;
+                for (std::size_t j = 0; j < accepted.size() && !offered; ++j) {
+                    offered = applies[j] && accepted[j].level > level &&
+                              accepted[j].entry->assignment.cls == *assignment.displaces;
+                }
+                applies[i] = offered;
+            }
+        }
+        std::vector<Candidate> filtered;
+        filtered.reserve(accepted.size());
+        for (std::size_t i = 0; i < accepted.size(); ++i) {
+            const Candidate& candidate = accepted[i];
+            if (applies[i]) {
+                filtered.push_back(candidate);
+                continue;
+            }
+            RejectedEvidence reject;
+            reject.entry = candidate.entry;
+            reject.via_subject = candidate.via_subject;
+            if (!candidate.entry->assignment.displaces.has_value()) {
+                reject.code = "exception_without_target";
+                reject.detail = "assignment '" + candidate.entry->assignment.id.str() +
+                                "' is declared as an exception but names no class to displace";
+            } else {
+                reject.code = "exception_target_mismatch";
+                reject.detail = "assignment '" + candidate.entry->assignment.id.str() +
+                                "' displaces class '" +
+                                candidate.entry->assignment.displaces->str() +
+                                "' but no valid broader assignment offers that class";
+            }
+            refuse(std::move(reject));
+        }
+        accepted = std::move(filtered);
+    };
+
     // Tier 1: evidence declared for the queried subject itself.
     collect_for_subject(query.subject, 0);
+    drop_inapplicable();
 
     if (accepted.empty()) {
         auto ancestors = subject_ancestors(image, query.subject);
@@ -543,61 +655,32 @@ PriorityDecision evaluate_query(const StateImage& image, const PriorityQuery& qu
                                      image.generation);
         }
         for (const auto& ancestor : ancestors.value()) {
-            const std::size_t before_accepted = accepted.size();
-            const std::size_t before_rejected = rejected.size();
+            const std::size_t before_refused = refused_total;
             collect_for_subject(ancestor.first, ancestor.second);
             // The closest ancestor that offered any evidence at all decides the tier: either
             // it supplied the class or it is the reason the inheritance lookup stopped.
-            if (accepted.size() > before_accepted || rejected.size() > before_rejected) {
+            if (!accepted.empty() || refused_total > before_refused) {
                 break;
             }
         }
+        drop_inapplicable();
+    }
+    if (budget_exhausted) {
+        return rejected_decision(limits, "evidence_scan_budget_exhausted",
+                                 "subject '" + query.subject.str() +
+                                     "' is covered by more usable assignments than the "
+                                     "evaluation budget of " +
+                                     std::to_string(limits.max_query_steps),
+                                 image.epoch, image.generation);
     }
 
-    // Exception/override filtering: an assignment that names the class it displaces only
-    // applies when a strictly broader scope actually offers that class.
-    auto displaces_target = [&](const Candidate& candidate) {
-        const auto& displaces = candidate.entry->assignment.displaces;
-        if (!displaces.has_value()) {
-            return true;
-        }
-        for (const auto& other : accepted) {
-            if (other.level > candidate.level && other.entry->assignment.cls == *displaces) {
-                return true;
-            }
-        }
-        return false;
-    };
-
-    std::vector<Candidate> filtered;
-    filtered.reserve(accepted.size());
-    for (const auto& candidate : accepted) {
-        if (candidate.entry->assignment.kind == AssignmentKind::Exception &&
-            !candidate.entry->assignment.displaces.has_value()) {
-            RejectedEvidence reject;
-            reject.entry = candidate.entry;
-            reject.via_subject = candidate.via_subject;
-            reject.code = "exception_without_target";
-            reject.detail = "assignment '" + candidate.entry->assignment.id.str() +
-                            "' is declared as an exception but names no class to displace";
-            rejected.push_back(std::move(reject));
-            continue;
-        }
-        if (candidate.entry->assignment.displaces.has_value() && !displaces_target(candidate)) {
-            RejectedEvidence reject;
-            reject.entry = candidate.entry;
-            reject.via_subject = candidate.via_subject;
-            reject.code = "exception_target_mismatch";
-            reject.detail = "assignment '" + candidate.entry->assignment.id.str() +
-                            "' displaces class '" +
-                            candidate.entry->assignment.displaces->str() +
-                            "' but no valid broader assignment offers that class";
-            rejected.push_back(std::move(reject));
-            continue;
-        }
-        filtered.push_back(candidate);
+    if (refused_total > rejected.size()) {
+        rejected.back().code = "evidence_scan_budget_exhausted";
+        rejected.back().detail =
+            "this and " + std::to_string(refused_total - rejected.size()) +
+            " further pieces of refused evidence are beyond the evaluation budget of " +
+            std::to_string(limits.max_query_steps) + " and are not described";
     }
-    accepted = std::move(filtered);
 
     for (const auto& candidate : accepted) {
         builder.push(make_step("candidate.accept", "binding_ok",
@@ -617,10 +700,6 @@ PriorityDecision evaluate_query(const StateImage& image, const PriorityQuery& qu
 
     // Every candidate that lost its authority is reported, whichever branch the outcome takes:
     // a caller must be able to see that evidence existed and why it was refused.
-    const std::size_t rejected_bound = limits.max_query_steps;
-    if (rejected.size() > rejected_bound) {
-        rejected.resize(rejected_bound);
-    }
     for (const auto& item : rejected) {
         decision.rejected_evidence.push_back(
             make_note(*item.entry, item.via_subject, item.code, item.detail));
@@ -628,15 +707,12 @@ PriorityDecision evaluate_query(const StateImage& image, const PriorityQuery& qu
 
     if (accepted.empty()) {
         const DefaultResolution fallback = resolve_unknown_default(image, query.scope);
-        const bool any_authority_rejection =
-            std::any_of(rejected.begin(), rejected.end(),
-                        [](const RejectedEvidence& item) { return item.authority_related; });
         if (!rejected.empty()) {
             decision.outcome = any_authority_rejection ? Outcome::Fenced : Outcome::Stale;
             decision.reason_code =
                 any_authority_rejection ? "evidence_fenced" : "evidence_stale";
             decision.reason =
-                "the fabric holds " + std::to_string(rejected.size()) +
+                "the fabric holds " + std::to_string(refused_total) +
                 " piece(s) of evidence for this subject and scope, and every one of them lost "
                 "its authority: " + rejected.front().code;
             decision.resolution = "none";
@@ -665,7 +741,8 @@ PriorityDecision evaluate_query(const StateImage& image, const PriorityQuery& qu
             decision.reason_code = "default_class_unavailable";
             decision.reason = "the policy declares default class '" + fallback.cls.str() +
                               "' for unassigned subjects but that class is not usable in scope '" +
-                              query.scope.str() + "'; the fabric does not substitute another class";
+                              query.scope.str() + "' as declared by " + fallback.source +
+                              "; the fabric does not substitute another class";
             decision.resolution = "none";
         } else {
             decision.outcome = Outcome::Unknown;
@@ -681,18 +758,24 @@ PriorityDecision evaluate_query(const StateImage& image, const PriorityQuery& qu
         final_step.detail = decision.reason;
         builder.push(std::move(final_step));
         decision.chain = std::move(chain);
-        decision.digest = compute_decision_digest(decision);
+        seal_decision(decision, limits);
         return decision;
     }
 
     // ---- choose the deciding level --------------------------------------------------------
-    // Normally the narrowest scope with valid evidence decides. A scope that declares itself
-    // non-overridable claims that role from every narrower scope, so it is chosen explicitly
-    // rather than by accident of iteration order.
+    // Normally the narrowest scope with valid evidence decides. A broader scope that declares
+    // itself non-overridable claims that role from every narrower scope, whatever the narrower
+    // scope declares about itself, so it is chosen explicitly rather than by accident of
+    // iteration order.
     std::size_t narrowest_level = accepted.front().level;
-    std::optional<std::size_t> authoritative_level;
     for (const auto& candidate : accepted) {
         narrowest_level = std::min(narrowest_level, candidate.level);
+    }
+    std::optional<std::size_t> authoritative_level;
+    for (const auto& candidate : accepted) {
+        if (candidate.level == narrowest_level) {
+            continue;
+        }
         const auto scope_node_for_level = image.scopes.find(scopes[candidate.level]);
         if (scope_node_for_level != image.scopes.end() &&
             !scope_node_for_level->second.definition.allow_override) {
@@ -793,7 +876,15 @@ PriorityDecision evaluate_query(const StateImage& image, const PriorityQuery& qu
     } else {
         decision.authoritative = true;
         decision.resolution = superseded.empty() ? "unique" : "narrower_scope";
-        if (!superseded.empty()) {
+        if (authoritative_level.has_value()) {
+            decision.outcome = Outcome::Overridden;
+            decision.resolution = "non_overridable_scope";
+            decision.reason_code = "non_overridable_scope";
+            decision.reason = "assignment '" + winner->entry->assignment.id.str() + "' in scope '" +
+                              scopes[deciding_level].str() +
+                              "' displaces narrower evidence because that scope declares itself "
+                              "non-overridable";
+        } else if (!superseded.empty()) {
             decision.outcome = Outcome::Overridden;
             decision.reason_code = "narrower_scope_overrides";
             decision.reason = "assignment '" + winner->entry->assignment.id.str() + "' in scope '" +
@@ -863,7 +954,7 @@ PriorityDecision evaluate_query(const StateImage& image, const PriorityQuery& qu
     }
 
     decision.chain = std::move(chain);
-    decision.digest = compute_decision_digest(decision);
+    seal_decision(decision, limits);
     return decision;
 }
 
